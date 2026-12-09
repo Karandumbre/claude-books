@@ -18,6 +18,10 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py taxcheck ID checks.json                      (replace an invoice's tax checks)
   books.py draft invoice.json | draftlines ID lines.json (draft an invoice to send; a person issues it)
   books.py render ID   (printable HTML of an invoice you send)    books.py sent ID --to EMAIL
+  books.py statement ACCOUNT_ID statement.json   (import bank statement lines for one of your accounts)
+  books.py txns [--all]                          (unmatched lines, each with suggested invoices)
+  books.py match TXN_ID INVOICE_ID [--amount]    (record the line as payment of the invoice)
+  books.py ignore TXN_ID --note "bank fee" | ignore TXN_ID --undo
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
@@ -44,6 +48,7 @@ CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
                   "payment_terms_days", "currency", "notes")
 BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
+TXN_FIELDS = ("date", "amount", "currency", "counterparty", "counterparty_iban", "description", "reference", "bank_ref")
 
 # Columns added after the first release. schema.sql creates new databases complete;
 # migrate() adds these to older ones before the views (which use them) are rebuilt.
@@ -57,6 +62,7 @@ NEW_COLUMNS = {
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
     "line_items": [("tax_rate", "REAL")],
+    "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
 }
 
 
@@ -398,7 +404,7 @@ def set_status(conn, inv_id, status, actor):
     return get_row(conn, inv_id)
 
 
-def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None, actor="claude"):
+def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None, actor="claude", bank_txn_id=None):
     actor = to_actor(actor)
     get_row(conn, inv_id)
     cents = to_cents(amount, "amount")
@@ -407,10 +413,11 @@ def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None,
     paid_on = to_date(paid_on, "date") or datetime.date.today().isoformat()
     with conn:
         cur = conn.execute(
-            "INSERT INTO payments(invoice_id, paid_on, amount_cents, method, reference) VALUES (?,?,?,?,?)",
-            (inv_id, paid_on, cents, method or None, reference or None))
-        log(conn, actor, inv_id, "payment added",
-            {"payment_id": cur.lastrowid, "amount_cents": cents, "paid_on": paid_on, "method": method, "reference": reference})
+            "INSERT INTO payments(invoice_id, paid_on, amount_cents, method, reference, bank_txn_id) VALUES (?,?,?,?,?,?)",
+            (inv_id, paid_on, cents, method or None, reference or None, bank_txn_id))
+        log(conn, actor, inv_id, "payment matched" if bank_txn_id else "payment added",
+            {"payment_id": cur.lastrowid, "amount_cents": cents, "paid_on": paid_on, "method": method,
+             "reference": reference, "bank_txn_id": bank_txn_id})
     return get_row(conn, inv_id)
 
 
@@ -964,6 +971,150 @@ def render_invoice(conn, inv_id):
 </body></html>"""
 
 
+# ---------- bank statements ----------
+
+def get_txn(conn, txn_id):
+    row = conn.execute("SELECT * FROM bank_txn_view WHERE id = ?", (txn_id,)).fetchone()
+    if not row:
+        raise LookupError(f"no bank transaction {txn_id}")
+    return dict(row)
+
+
+def import_statement(conn, account_id, data, actor="claude"):
+    """Save statement lines for one of our own accounts. Lines imported before are skipped."""
+    actor = to_actor(actor)
+    acct = get_bank_account(conn, account_id)
+    if acct["party_id"] is not None:
+        raise ValueError("statements go into one of your own company's bank accounts, not a contact's")
+    if not isinstance(data, dict) or not isinstance(data.get("transactions"), list) or not data["transactions"]:
+        raise ValueError('statement: an object with a non-empty "transactions" list')
+    default_cur = acct["currency"] or (get_company(conn) or {}).get("base_currency") or "USD"
+    text = lambda v: str(v or "").strip() or None
+    rows, seen = [], {}
+    for n, t in enumerate(data["transactions"], 1):
+        p = f"transactions[{n}]."
+        if not isinstance(t, dict):
+            raise ValueError(f"{p[:-1]}: must be an object")
+        unknown = set(t) - set(TXN_FIELDS)
+        if unknown:
+            raise ValueError(f"{p}unknown fields: {', '.join(sorted(unknown))} (allowed: {', '.join(TXN_FIELDS)})")
+        amount = to_cents(t.get("amount"), p + "amount")
+        if not amount:
+            raise ValueError(f"{p}amount: required and not zero (money in positive, money out negative)")
+        row = {"account_id": account_id, "booked_on": to_date(t.get("date"), p + "date"), "amount_cents": amount,
+               "currency": to_currency(t.get("currency") or default_cur), "counterparty": text(t.get("counterparty")),
+               "counterparty_iban": re.sub(r"[^0-9A-Z]", "", str(t.get("counterparty_iban") or "").upper()) or None,
+               "description": text(t.get("description")), "reference": text(t.get("reference")),
+               "bank_ref": text(t.get("bank_ref")), "statement_file": text(data.get("file"))}
+        if not row["booked_on"]:
+            raise ValueError(f"{p}date: required")
+        key = row["bank_ref"] or "|".join(str(row[k] or "") for k in
+                                          ("booked_on", "amount_cents", "counterparty", "description", "reference"))
+        seen[key] = seen.get(key, 0) + 1  # two identical card payments on one day stay two lines
+        row["fingerprint"] = f"{account_id}|{key}|{seen[key]}"
+        rows.append(row)
+    opening = to_cents(data.get("opening_balance"), "opening_balance")
+    closing = to_cents(data.get("closing_balance"), "closing_balance")
+    if opening is not None and closing is not None and opening + sum(r["amount_cents"] for r in rows) != closing:
+        raise ValueError("opening balance + lines does not equal closing balance: a line is missing or misread")
+    added = []
+    with conn:
+        for r in rows:
+            cur = conn.execute(f"INSERT OR IGNORE INTO bank_transactions({', '.join(r)}) VALUES ({', '.join('?' * len(r))})",
+                               list(r.values()))
+            if cur.rowcount:
+                added.append(cur.lastrowid)
+        log(conn, actor, None, "statement imported",
+            {"bank_account_id": account_id, "file": text(data.get("file")), "lines": len(rows), "new": len(added)})
+    return {"imported": len(added), "already_imported": len(rows) - len(added), "ids": added}
+
+
+def suggest_matches(conn, txn_id, limit=5):
+    """Open approved invoices this line probably pays, best first, with the reasons."""
+    t = get_txn(conn, txn_id)
+    if t["state"] in ("ignored", "matched"):
+        return []
+    kind = "receivable" if t["amount_cents"] > 0 else "payable"
+    text = norm_name(f"{t['description'] or ''} {t['reference'] or ''}")
+    who = norm_name(t["counterparty"])
+    out = []
+    for inv in conn.execute("""SELECT * FROM invoice_view WHERE status = 'approved' AND balance_cents > 0
+                               AND kind = ? AND currency = ?""", (kind, t["currency"])):
+        score, why, warn = 0, [], []
+        number, party = norm_name(inv["number"]), norm_name(inv["party"])
+        if len(number) >= 3 and number in text:
+            score += 50; why.append("invoice number is in the payment text")
+        if inv["balance_cents"] == t["unmatched_cents"]:
+            score += 30; why.append("amount equals the open balance")
+        if who and party and min(len(who), len(party)) >= 4 and (who in party or party in who):
+            score += 20; why.append("name matches")
+        if t["counterparty_iban"]:
+            ibans = dict(conn.execute("SELECT iban, status FROM bank_accounts WHERE party_id = ? AND iban IS NOT NULL",
+                                      (inv["party_id"],)).fetchall())
+            if t["counterparty_iban"] in ibans:
+                score += 20; why.append("their bank account")
+            if kind == "payable" and ibans.get(t["counterparty_iban"]) != "verified":
+                warn.append(f"money went to {t['counterparty_iban']}, which is not a verified account of this vendor")
+        if score >= 30:
+            keep = ("id", "number", "party", "issue_date", "due_date", "currency", "total_cents", "balance_cents")
+            out.append({"invoice": {k: inv[k] for k in keep}, "score": score, "reasons": why, "warnings": warn})
+    return sorted(out, key=lambda m: -m["score"])[:limit]
+
+
+def get_txn_detail(conn, txn_id):
+    return {"transaction": get_txn(conn, txn_id),
+            "payments": [dict(r) for r in conn.execute(
+                """SELECT pm.*, i.number, i.kind, p.name AS party FROM payments pm
+                   JOIN invoices i ON i.id = pm.invoice_id JOIN parties p ON p.id = i.party_id
+                   WHERE pm.bank_txn_id = ? ORDER BY pm.id""", (txn_id,))],
+            "suggestions": suggest_matches(conn, txn_id)}
+
+
+def list_txns(conn, open_only=True):
+    sql = "SELECT * FROM bank_txn_view"
+    if open_only:
+        sql += " WHERE state IN ('unmatched', 'partial')"
+    return [dict(r) for r in conn.execute(sql + " ORDER BY booked_on DESC, id DESC")]
+
+
+def match_txn(conn, txn_id, inv_id, amount=None, actor="claude"):
+    """Record a statement line (or part of it) as payment of an invoice."""
+    t, inv = get_txn(conn, txn_id), get_row(conn, inv_id)
+    kind = "receivable" if t["amount_cents"] > 0 else "payable"
+    if t["state"] == "ignored":
+        raise ValueError("this line is ignored; undo that first")
+    if inv["kind"] != kind:
+        raise ValueError(f"money {'in' if kind == 'receivable' else 'out'} can only pay a {kind}")
+    if inv["status"] != "approved":
+        raise ValueError("only approved invoices can be matched")
+    if inv["currency"] != t["currency"]:
+        raise ValueError(f"currency: the line is in {t['currency']}, the invoice in {inv['currency']}")
+    cents = to_cents(amount, "amount") if amount not in (None, "") else min(t["unmatched_cents"], inv["balance_cents"])
+    if not cents or cents <= 0:
+        raise ValueError("nothing left to match: the line or the invoice is already fully matched")
+    if cents > t["unmatched_cents"]:
+        raise ValueError(f"amount: only {t['unmatched_cents'] / 100:.2f} of this line is unmatched")
+    if cents > inv["balance_cents"]:
+        raise ValueError(f"amount: the invoice has only {inv['balance_cents'] / 100:.2f} open")
+    add_payment(conn, inv_id, Decimal(cents) / 100, t["booked_on"], "bank",
+                t["reference"] or t["description"], actor, bank_txn_id=txn_id)
+    return get_txn_detail(conn, txn_id)
+
+
+def set_txn_ignored(conn, txn_id, note, actor):
+    """Mark a line as paying no invoice (bank fee, own transfer, salary), or undo that with no note."""
+    actor = to_actor(actor)
+    t = get_txn(conn, txn_id)
+    note = str(note or "").strip() or None
+    if note and t["state"] == "matched":
+        raise ValueError("this line is fully matched; remove its payments first")
+    with conn:
+        conn.execute("UPDATE bank_transactions SET ignored_note = ?, ignored_by = ? WHERE id = ?",
+                     (note, note and actor, txn_id))
+        log(conn, actor, None, "bank line ignored" if note else "bank line un-ignored", {"bank_txn_id": txn_id, "note": note})
+    return get_txn_detail(conn, txn_id)
+
+
 # ---------- reads ----------
 
 def get_row(conn, inv_id):
@@ -1057,6 +1208,12 @@ def main(argv=None):
     p = sub.add_parser("draftlines"); p.add_argument("id", type=int); p.add_argument("file", help="JSON list, or -")
     p = sub.add_parser("render"); p.add_argument("id", type=int)
     p = sub.add_parser("sent"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
+    p = sub.add_parser("statement"); p.add_argument("account", type=int, help="id of your bank account")
+    p.add_argument("file", help="JSON, or -")
+    p = sub.add_parser("txns"); p.add_argument("--all", action="store_true", help="include matched and ignored lines")
+    p = sub.add_parser("match"); p.add_argument("txn", type=int); p.add_argument("invoice", type=int); p.add_argument("--amount")
+    p = sub.add_parser("ignore"); p.add_argument("txn", type=int)
+    g = p.add_mutually_exclusive_group(required=True); g.add_argument("--note"); g.add_argument("--undo", action="store_true")
     # No issue command on purpose: a person issues invoices, in the dashboard.
     # No approve/reject command on purpose: approval is the bookkeeper's job, in the dashboard.
     a = ap.parse_args(argv)
@@ -1126,6 +1283,14 @@ def main(argv=None):
                 out = {"file": str(path)}
             elif a.cmd == "sent":
                 out = mark_sent(conn, a.id, a.to, a.actor)
+            elif a.cmd == "statement":
+                out = import_statement(conn, a.account, json.loads(read_input(a.file)), a.actor)
+            elif a.cmd == "txns":
+                out = [{**t, "suggestions": suggest_matches(conn, t["id"], 3)} for t in list_txns(conn, not a.all)]
+            elif a.cmd == "match":
+                out = match_txn(conn, a.txn, a.invoice, a.amount, a.actor)
+            elif a.cmd == "ignore":
+                out = set_txn_ignored(conn, a.txn, None if a.undo else a.note, a.actor)
             elif a.cmd == "taxcheck":
                 out = set_checks(conn, a.id, json.loads(read_input(a.file)), a.actor)
             elif a.cmd == "bank":

@@ -421,6 +421,69 @@ class BooksTest(unittest.TestCase):
         self.assertEqual(books.get_row(self.conn, inv["id"])["status"], "needs_review")
 
 
+class StatementTest(unittest.TestCase):
+    tearDown = BooksTest.tearDown
+
+    def setUp(self):
+        BooksTest.setUp(self)
+        self.acct = books.add_bank_account(self.conn, None, {"iban": IBAN_B, "currency": "EUR"}, "Karan")["id"]
+        self.bill = books.ingest(self.conn, {**SAMPLE, "seller": {**SAMPLE["seller"], "bank": {"iban": IBAN_A}}})
+        books.set_status(self.conn, self.bill["id"], "approved", "Priya")
+        self.bill = books.get_row(self.conn, self.bill["id"])
+        cur = self.bill["currency"]
+        self.lines = [
+            {"date": "2026-12-01", "amount": "-1416.00", "currency": cur, "counterparty": "Acme Supplies",
+             "counterparty_iban": IBAN_A.replace(" ", ""), "description": f"Invoice {SAMPLE['number']}"},
+            {"date": "2026-12-01", "amount": "-2.50", "currency": cur, "description": "Fee"},
+            {"date": "2026-12-01", "amount": "-2.50", "currency": cur, "description": "Fee"}]
+
+    def test_import_skips_repeats_and_checks_balance(self):
+        data = {"transactions": self.lines, "opening_balance": "2000", "closing_balance": "579.00"}
+        self.assertEqual(books.import_statement(self.conn, self.acct, data)["imported"], 3)  # equal fees kept apart
+        self.assertEqual(books.import_statement(self.conn, self.acct, data)["imported"], 0)
+        with self.assertRaisesRegex(ValueError, "closing balance"):
+            books.import_statement(self.conn, self.acct, {**data, "closing_balance": "580"})
+        with self.assertRaisesRegex(ValueError, "own company"):
+            party = self.bill["party_id"]
+            other = books.add_bank_account(self.conn, party, {"iban": "NL91ABNA0417164300"}, "K")["id"]
+            books.import_statement(self.conn, other, data)
+
+    def test_suggest_match_and_unmatch(self):
+        books.import_statement(self.conn, self.acct, {"transactions": self.lines})
+        txn = books.list_txns(self.conn)[-1]["id"]  # the bill payment
+        top = books.suggest_matches(self.conn, txn)[0]
+        self.assertEqual(top["invoice"]["id"], self.bill["id"])
+        self.assertEqual(top["score"], 120)
+        self.assertIn("not a verified account", top["warnings"][0])  # IBAN from the invoice is still unverified
+        with self.assertRaisesRegex(ValueError, "only 1416.00"):
+            books.match_txn(self.conn, txn, self.bill["id"], "2000", "Priya")
+        d = books.match_txn(self.conn, txn, self.bill["id"], None, "Priya")
+        self.assertEqual((d["transaction"]["state"], d["suggestions"]), ("matched", []))
+        self.assertEqual(books.get_row(self.conn, self.bill["id"])["payment_state"], "paid")
+        books.delete_payment(self.conn, d["payments"][0]["id"], "Priya")
+        self.assertEqual(books.get_txn(self.conn, txn)["state"], "unmatched")
+
+    def test_wrong_direction_and_ignore(self):
+        books.import_statement(self.conn, self.acct, {"transactions": [{**self.lines[0], "amount": "1416"}] + self.lines[1:]})
+        txns = books.list_txns(self.conn)
+        with self.assertRaisesRegex(ValueError, "money in can only pay a receivable"):
+            books.match_txn(self.conn, txns[-1]["id"], self.bill["id"], None, "Priya")
+        books.set_txn_ignored(self.conn, txns[0]["id"], "bank fee", "Priya")
+        self.assertEqual(len(books.list_txns(self.conn)), 2)
+        books.set_txn_ignored(self.conn, txns[0]["id"], "", "Priya")
+        self.assertEqual(len(books.list_txns(self.conn)), 3)
+
+    def test_cli(self):
+        f = Path(self.tmp.name) / "s.json"
+        f.write_text(json.dumps({"transactions": self.lines}))
+        self.assertEqual(cli(["--db", str(self.db), "statement", str(self.acct), str(f)]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "txns"]), 0)
+        txn = books.list_txns(self.conn)[-1]["id"]
+        self.assertEqual(cli(["--db", str(self.db), "match", str(txn), str(self.bill["id"]), "--amount", "16"]), 0)
+        self.assertEqual(books.get_txn(self.conn, txn)["state"], "partial")
+        self.assertEqual(cli(["--db", str(self.db), "ignore", str(txn), "--note", "rest is a deposit"]), 0)
+
+
 class MigrationTest(unittest.TestCase):
     def test_old_database_gains_new_columns_and_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,6 +593,17 @@ class DashboardTest(unittest.TestCase):
         code, body = self.req(f"/invoices/{inv}/print")
         self.assertEqual(code, 200)
         self.assertIn(b"Api Customer", body)
+
+    def test_bank_lines_api(self):
+        with contextlib.closing(books.connect(self.db)) as c:
+            acct = books.add_bank_account(c, None, {"iban": "NL91ABNA0417164300"}, "Priya")["id"]
+            books.import_statement(c, acct, {"transactions": [{"date": "2026-12-01", "amount": "-9.99", "description": "x"}]})
+        txn = json.loads(self.req("/api/transactions")[1])[0]["id"]
+        self.assertEqual(self.req(f"/api/transactions/{txn}/ignore", {"note": "fee", "actor": "claude"})[0], 400)
+        code, body = self.req(f"/api/transactions/{txn}/ignore", {"note": "fee", "actor": "Priya"})
+        self.assertEqual(json.loads(body)["transaction"]["state"], "ignored")
+        self.assertEqual(self.req(f"/api/transactions/{txn}/match", {"invoice_id": "", "actor": "Priya"})[0], 400)
+        self.assertEqual(json.loads(self.req("/api/transactions?all=1")[1])[0]["id"], txn)
 
     def test_files_cannot_escape_folder(self):
         self.assertEqual(self.req("/files/a.txt"), (200, b"original"))

@@ -81,6 +81,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bank-accounts":  # ?party=ID for a contact, none for our company
                 party = q.get("party")
                 return self.send(200, books.list_bank_accounts(conn, int(party) if party and party.isdigit() else None))
+            if path == "/api/transactions":
+                return self.send(200, books.list_txns(conn, q.get("all") != "1"))
+            if m := re.fullmatch(r"/api/transactions/(\d+)", path):
+                return self.send(200, books.get_txn_detail(conn, int(m[1])))
             if m := re.fullmatch(r"/invoices/(\d+)/print", path):
                 return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8")
             if path.startswith("/files/"):
@@ -152,6 +156,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.add_bank_account(conn, int(party) if party else None, body.get("fields") or {}, actor))
             if m := re.fullmatch(r"/api/bank-accounts/(\d+)/status", path):
                 return self.send(200, books.set_bank_status(conn, int(m[1]), body.get("status"), actor, body.get("note")))
+            if m := re.fullmatch(r"/api/transactions/(\d+)/match", path):
+                if not str(body.get("invoice_id") or "").isdigit():
+                    raise ValueError("invoice: choose one")
+                return self.send(200, books.match_txn(conn, int(m[1]), int(body["invoice_id"]), body.get("amount"), actor))
+            if m := re.fullmatch(r"/api/transactions/(\d+)/ignore", path):
+                return self.send(200, books.set_txn_ignored(conn, int(m[1]), body.get("note"), actor))
             if m := re.fullmatch(r"/api/payments/(\d+)/delete", path):
                 row = books.delete_payment(conn, int(m[1]), actor)
                 return self.send(200, books.get_invoice(conn, row["id"]))

@@ -65,6 +65,14 @@ sequence (for example `INV-2026-0001`, set in Settings), today's date, and is lo
 email it (the **Email** button fills in the message), and mark it as sent. Claude can draft the email for you if it
 has an email connector, but never sends without your OK.
 
+## Bank statements
+
+Give Claude a statement in any format (CSV, PDF, MT940, CAMT). It imports the lines into one of your accounts,
+checking that they add up from the opening to the closing balance, and skips lines it has seen before. The **Bank**
+tab lists unmatched lines with suggested invoices and the reasons (invoice number in the payment text, amount equals
+the balance, name, known bank account). Click **Match** to record the payment, or ignore lines that pay no invoice
+(fees, transfers between your accounts). Money paid to an account that is not the vendor's verified one is flagged.
+
 ## Tax rules for any country
 
 There are no built-in country packs. At setup Claude asks about your tax situation (registered or not, which scheme,
@@ -85,6 +93,8 @@ Claude uses `scripts/books.py`; you can too:
 python3 scripts/books.py --db books/books.db ingest examples/sample-invoice.json
 python3 scripts/books.py --db books/books.db pay 1 --amount 500 --date 2026-12-09
 python3 scripts/books.py --db books/books.db summary
+python3 scripts/books.py --db books/books.db statement 1 statement.json
+python3 scripts/books.py --db books/books.db txns
 python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 ```
 
@@ -107,9 +117,10 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 ## What it does not do
 
-It tracks invoices, bills, payments and contacts, and creates invoices to send. Credit notes and e-invoice formats
+It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Credit notes and e-invoice formats
 (Peppol, India's IRN) are not supported yet. It is not full accounting: no double-entry ledger, chart of accounts,
-bank reconciliation, tax returns, or multi-company support. Line items cannot be edited in the dashboard
+tax returns, or multi-company support. Statement matching needs the same currency on both sides (no FX), and lines
+are not fetched from the bank automatically. Line items cannot be edited in the dashboard
 (header fields and totals can).
 
 ## Tests

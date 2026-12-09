@@ -118,7 +118,29 @@ CREATE TABLE IF NOT EXISTS payments (
   amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
   method       TEXT,
   reference    TEXT,
-  created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  bank_txn_id  INTEGER REFERENCES bank_transactions(id)  -- set when matched to a bank statement line
+);
+
+-- Lines from your own bank statements. Claude reads the statement (CSV, PDF, MT940, CAMT, ...) and imports them.
+-- A line is matched by recording payments against it (one line can pay several invoices);
+-- removing the payment unmatches it. Lines that pay no invoice (fees, transfers) are ignored with a note.
+CREATE TABLE IF NOT EXISTS bank_transactions (
+  id                INTEGER PRIMARY KEY,
+  account_id        INTEGER NOT NULL REFERENCES bank_accounts(id),  -- one of our company's accounts
+  booked_on         TEXT NOT NULL,
+  amount_cents      INTEGER NOT NULL CHECK (amount_cents <> 0),     -- money in > 0, money out < 0
+  currency          TEXT NOT NULL,
+  counterparty      TEXT,
+  counterparty_iban TEXT,
+  description       TEXT,
+  reference         TEXT,
+  bank_ref          TEXT,            -- the bank's own id for the line, if the statement has one
+  statement_file    TEXT,
+  fingerprint       TEXT NOT NULL UNIQUE,  -- stops the same line being imported twice
+  ignored_note      TEXT,            -- set when a person says this line pays no invoice
+  ignored_by        TEXT,
+  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Every change, by Claude or by a person. Never updated or deleted by the app.
@@ -136,6 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_audit_invoice ON audit_log(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_bank_party ON bank_accounts(party_id);
 CREATE INDEX IF NOT EXISTS idx_checks_invoice ON invoice_checks(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_payments_txn ON payments(bank_txn_id);
 
 -- One row per invoice with paid amount, balance, overdue days and review flags.
 DROP VIEW IF EXISTS invoice_view;
@@ -223,3 +246,18 @@ SELECT substr(pm.paid_on, 1, 7) AS month, i.kind, i.currency,
 FROM payments pm JOIN invoices i ON i.id = pm.invoice_id
 WHERE i.status = 'approved'
 GROUP BY 1, 2, 3;
+
+-- Bank statement lines with how much of each is matched to invoices.
+DROP VIEW IF EXISTS bank_txn_view;
+CREATE VIEW bank_txn_view AS
+SELECT t.*, COALESCE(ba.iban, ba.account_number) AS account, ba.bank_name,
+  COALESCE(m.cents, 0)                       AS matched_cents,
+  ABS(t.amount_cents) - COALESCE(m.cents, 0) AS unmatched_cents,
+  CASE WHEN t.ignored_note IS NOT NULL THEN 'ignored'
+       WHEN COALESCE(m.cents, 0) = 0 THEN 'unmatched'
+       WHEN m.cents < ABS(t.amount_cents) THEN 'partial'
+       ELSE 'matched' END AS state
+FROM bank_transactions t
+JOIN bank_accounts ba ON ba.id = t.account_id
+LEFT JOIN (SELECT bank_txn_id, SUM(amount_cents) AS cents FROM payments
+           WHERE bank_txn_id IS NOT NULL GROUP BY bank_txn_id) m ON m.bank_txn_id = t.id;

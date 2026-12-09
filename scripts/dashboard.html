@@ -75,6 +75,7 @@
     <button role="tab" data-tab="payable">Payables</button>
     <button role="tab" data-tab="receivable">Receivables</button>
     <button role="tab" data-tab="all">All invoices</button>
+    <button role="tab" data-tab="bank">Bank <span class="count" id="bank-count" hidden></span></button>
     <button role="tab" data-tab="reports">Reports</button>
     <button role="tab" data-tab="contacts">Contacts</button>
     <button role="tab" data-tab="activity">Activity</button>
@@ -164,6 +165,20 @@ const tabs = {
   payable: () => kindView("payable", "Bills you owe (approved)."),
   receivable: () => kindView("receivable", "Invoices customers owe you (approved)."),
   async all() { return invoiceTable(await api("/api/invoices")); },
+  async bank() {
+    const rows = await api(`/api/transactions${state.openOnly ? "" : "?all=1"}`);
+    return `<div class="bar">Lines from your bank statements. Ask Claude to import a statement; match each line to the invoice it pays.
+      <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px;margin-left:auto">
+      <input type="checkbox" id="open-only" ${state.openOnly ? "checked" : ""}> Unmatched only</label></div>` +
+      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Account</th><th>Counterparty</th>
+        <th>Description</th><th class="num">Amount</th><th>Status</th></tr></thead><tbody>
+        ${rows.map(t => `<tr class="click${t.id === state.txn ? " sel" : ""}" data-txn="${t.id}">
+          <td><button class="link" data-txn="${t.id}">${esc(t.booked_on)}</button></td>
+          <td class="num-id">…${esc(String(t.account).slice(-4))}</td><td>${esc(t.counterparty)}</td>
+          <td style="white-space:normal">${esc([t.description, t.reference].filter(Boolean).join(" · "))}</td>
+          <td class="num">${money(t.amount_cents, t.currency)}</td><td>${txnPill(t)}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">${state.openOnly ? "Every imported line is matched or ignored." : "No statements imported yet."}</div>`);
+  },
   async reports() {
     const s = await api("/api/summary");
     const agingRows = s.aging.map(a => `<tr><td>${a.kind === "payable" ? "Payables" : "Receivables"}</td><td>${esc(a.currency)}</td>
@@ -244,6 +259,8 @@ async function render() {
     $("#setup").hidden = state.tab === "settings" || !!state.company;
     const review = await api("/api/invoices?status=needs_review");
     const c = $("#review-count"); c.textContent = review.length; c.hidden = !review.length;
+    const open = await api("/api/transactions");
+    const b = $("#bank-count"); b.textContent = open.length; b.hidden = !open.length;
   } catch (e) { $("#view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 
@@ -257,7 +274,7 @@ async function openInvoice(id) {
 
 function renderDetail(d) {
   const i = d.invoice, aside = $("#detail");
-  state.contact = null; showPanel();
+  state.contact = state.txn = null; showPanel();
   const field = (name, label, value, type = "text", cls = "") =>
     `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
   aside.innerHTML = `
@@ -416,6 +433,7 @@ function bankSection(accounts, partyId) {
 
 async function refreshOpen() {
   if (state.contact) return openContact(state.contact);
+  if (state.txn) return openTxn(state.txn);
   if (state.id) return openInvoice(state.id);
   render();
 }
@@ -533,13 +551,75 @@ function bindDraft(aside, id) {
   };
 }
 
+// ---------- bank statement lines ----------
+
+const txnPill = t => `<span class="pill ${{ matched: "approved", partial: "partial", unmatched: "needs_review", ignored: "rejected" }[t.state]}">${esc(t.state)}</span>`;
+
+async function openTxn(id) {
+  state.txn = id; state.id = state.contact = null;
+  try { renderTxn(await api(`/api/transactions/${id}`)); render(); } catch (e) { toast(e.message, true); }
+}
+
+async function renderTxn(d) {
+  const t = d.transaction, aside = $("#detail"), kind = t.amount_cents > 0 ? "receivable" : "payable";
+  state.txn = t.id; state.id = state.contact = null; showPanel();
+  const open = t.state === "ignored" || t.state === "matched" ? [] :
+    (await api(`/api/invoices?status=approved&kind=${kind}&open=1`)).filter(i => i.currency === t.currency);
+  aside.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+      <div><strong>${t.amount_cents > 0 ? "Money in" : "Money out"} · ${money(Math.abs(t.amount_cents), t.currency)}</strong><br>
+        <span class="bar" style="margin:0">${esc(t.booked_on)} · ${txnPill(t)}</span></div>
+      <button class="btn" id="close" aria-label="Close details">✕</button></div>
+    <p>${esc(t.counterparty) || "<span class=bar>No counterparty</span>"}${t.counterparty_iban ? ` · <span class="num-id">${groupIban(t.counterparty_iban)}</span>` : ""}<br>
+      ${esc([t.description, t.reference].filter(Boolean).join(" · "))}</p>
+    <p class="bar" style="display:block">Account <span class="num-id">${groupIban(t.account)}</span>${t.bank_name ? " · " + esc(t.bank_name) : ""}
+      ${t.statement_file ? ` · from ${esc(t.statement_file)}` : ""}</p>
+    ${t.state === "ignored" ? `<div class="flags">Ignored by ${esc(t.ignored_by)}: ${esc(t.ignored_note)}</div>
+      <div class="actions"><button class="btn" id="unignore">Undo ignore</button></div>` : ""}
+
+    ${d.payments.length ? `<h2>Matched to</h2><div class="table-wrap"><table><tbody>${d.payments.map(p => `<tr>
+      <td><button class="link" data-id="${p.invoice_id}">${esc(p.number)}</button> · ${esc(p.party)}</td>
+      <td class="num">${money(p.amount_cents, t.currency)}</td>
+      <td><button class="link" data-del-payment="${p.id}" aria-label="Unmatch ${esc(p.number)}">unmatch</button></td></tr>`).join("")}
+      </tbody></table></div>` : ""}
+
+    ${t.state === "unmatched" || t.state === "partial" ? `
+      <h2>Suggested ${kind === "receivable" ? "invoices" : "bills"} · ${money(t.unmatched_cents, t.currency)} to match</h2>
+      ${d.suggestions.length ? d.suggestions.map(s => `<div class="bank${s.warnings.length ? " bank-alert" : ""}">
+        <div style="display:flex;justify-content:space-between;gap:8px">
+          <span><button class="link" data-id="${s.invoice.id}">${esc(s.invoice.number)}</button> · ${esc(s.invoice.party)}</span>
+          <span>${money(s.invoice.balance_cents, s.invoice.currency)} open</span></div>
+        <div class="bar" style="margin:2px 0 0">${esc(s.reasons.join(", "))}</div>
+        ${s.warnings.map(w => `<div class="flag">⚠ ${esc(w)}</div>`).join("")}
+        <div class="actions" style="margin-top:6px"><button class="btn primary" data-match="${s.invoice.id}">Match</button></div>
+      </div>`).join("") : `<p class="bar">No likely match. Pick one below, or ignore the line if it pays no invoice.</p>`}
+      ${open.length ? `<form class="grid" id="match" style="margin-top:8px">
+        <label class="wide">Other open ${kind === "receivable" ? "invoice" : "bill"}<select name="invoice_id" required><option value="">Choose…</option>
+          ${open.map(i => `<option value="${i.id}">${esc(i.number)} · ${esc(i.party)} · ${dec(i.balance_cents)} open</option>`).join("")}</select></label>
+        <label>Amount (blank: as much as fits)<input name="amount" inputmode="decimal"></label>
+        <div class="actions wide"><button class="btn" type="submit">Match</button></div></form>` : ""}
+      <form class="grid" id="ignore" style="margin-top:12px">
+        <label class="wide">Pays no invoice? Say what it is<input name="note" required placeholder="e.g. bank fee, transfer between own accounts"></label>
+        <div class="actions wide"><button class="btn" type="submit">Ignore line</button></div></form>` : ""}`;
+  $("#close").onclick = closePanel;
+  const post = (path, body, msg) => write(`/api/transactions/${t.id}/${path}`, body, msg, renderTxn);
+  aside.querySelectorAll("[data-match]").forEach(b => b.onclick = () => post("match", { invoice_id: b.dataset.match }, "Matched"));
+  if ($("#match")) $("#match").onsubmit = e => { e.preventDefault(); post("match", Object.fromEntries(new FormData(e.target)), "Matched"); };
+  if ($("#ignore")) $("#ignore").onsubmit = e => { e.preventDefault(); post("ignore", { note: e.target.note.value }, "Line ignored"); };
+  if ($("#unignore")) $("#unignore").onclick = () => post("ignore", { note: "" }, "Ignore undone");
+  aside.querySelectorAll("[data-del-payment]").forEach(b => b.onclick = () => {
+    if (confirm("Unmatch? The payment is removed from the invoice and stays in the history log."))
+      write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Unmatched", () => openTxn(t.id));
+  });
+}
+
 // ---------- contact panel ----------
 
 function showPanel() { $("#detail").hidden = false; $("#main").classList.add("open"); }
-function closePanel() { state.id = state.contact = null; $("#detail").hidden = true; $("#main").classList.remove("open"); render(); }
+function closePanel() { state.id = state.contact = state.txn = null; $("#detail").hidden = true; $("#main").classList.remove("open"); render(); }
 
 async function openContact(id) {
-  state.contact = id; state.id = null;
+  state.contact = id; state.id = state.txn = null;
   try { renderContact(id ? await api(`/api/contacts/${id}`) : { contact: { role: "vendor" }, invoices: [] }); render(); }
   catch (e) { toast(e.message, true); }
 }
@@ -586,6 +666,8 @@ $("#view-wrap").addEventListener("click", e => {
   if (e.target.id === "new-invoice") return newDraft();
   const contact = e.target.closest("[data-contact]");
   if (contact) return openContact(Number(contact.dataset.contact));
+  const txn = e.target.closest("[data-txn]");
+  if (txn) return openTxn(Number(txn.dataset.txn));
   const row = e.target.closest("[data-id]");
   if (row) openInvoice(Number(row.dataset.id));
 });

@@ -204,11 +204,51 @@ When the user asks you to invoice a customer:
 Issued invoices cannot be edited. A mistake is fixed by voiding it in the dashboard and issuing a new one
 (credit notes are not supported yet).
 
+## Bank statements and matching payments
+
+When the user gives you a bank statement (CSV export, PDF, MT940 or CAMT file, or a screenshot):
+
+1. Find which of the company's accounts it is: `books.py bank list company`, matching the IBAN or account
+   number printed on the statement. If it is not there, ask the user and add it with `books.py bank add company ...`.
+2. Read every line and write JSON. Money in is positive, money out negative, plain numbers:
+
+```json
+{
+  "file": "abn-2026-11.csv",
+  "opening_balance": "12000.00",
+  "closing_balance": "12976.00",
+  "transactions": [
+    {"date": "2026-11-28", "amount": "1416.00", "counterparty": "Blue Fern BV",
+     "counterparty_iban": "NL91ABNA0417164300", "description": "Payment INV-2026-0001", "bank_ref": "TX123"},
+    {"date": "2026-11-30", "amount": "-440.00", "counterparty": "Fjord Data AS", "reference": "FD-77"}
+  ]
+}
+```
+
+   Fields per line: date, amount, currency (defaults to the account's), counterparty, counterparty_iban,
+   description, reference, bank_ref (the bank's own id for the line, if shown). Always include
+   `opening_balance` and `closing_balance` when the statement shows them: the import is refused if the lines
+   do not add up, which catches a missed or misread line.
+3. Import: `books.py statement ACCOUNT_ID statement.json`. Lines imported before are skipped, so overlapping
+   statements are fine.
+4. `books.py txns` lists unmatched lines, each with suggested invoices and the reasons (invoice number in the
+   text, amount equals the open balance, name, their bank account). Tell the user what you found:
+   likely matches, and lines with no match. Point out any warning that money went to an account that is not a
+   verified account of the vendor.
+5. The bookkeeper confirms matches in the dashboard's **Bank** tab. When the user tells you to, you can match
+   with `books.py match TXN_ID INVOICE_ID [--amount 500.00]` (one line can pay several invoices; leave
+   `--amount` out to match as much as fits), or mark a line that pays no invoice with
+   `books.py ignore TXN_ID --note "bank fee"`. Matching records a payment on the invoice; removing that payment
+   unmatches the line.
+
+Only approved invoices in the same currency can be matched.
+
 ## Things you must not do
 
 - Do not approve or reject invoices. There is no command for it on purpose: that is the bookkeeper's job.
 - Do not write to the database with your own SQL. Use `books.py` commands so every change is logged.
 - Do not record a payment unless the user tells you it was paid (amount and date, or "paid in full today").
+  Do not match or ignore bank lines unless the user tells you to; suggest, and let them confirm.
 - Do not send an invoice or any email without the user's explicit OK for that recipient and message.
 - Do not verify bank accounts. There is no command for it: a person confirms details outside the invoice
   and marks them verified in the dashboard. Never tell the user an account is safe to pay because it
