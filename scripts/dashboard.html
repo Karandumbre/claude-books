@@ -197,6 +197,7 @@ const tabs = {
   async settings() {
     const c = (await api("/api/company")) || {};
     const accounts = c.legal_name ? await api("/api/bank-accounts") : [];
+    const rules = await api("/api/rules");
     const f = (name, label, type = "text", cls = "") =>
       `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
     return `<div class="panel"><h2>Your company</h2>
@@ -209,9 +210,12 @@ const tabs = {
         <label class="wide">Address<textarea name="address">${esc(c.address)}</textarea></label>
         ${f("country", "Country (2 letters, e.g. NL)")}${f("base_currency", "Main currency (e.g. EUR)")}
         ${f("email", "Email", "email", "wide")}
+        <label class="wide">Tax situation (Claude uses this to pick the rules)<input name="tax_regime"
+          value="${esc(c.tax_regime)}" placeholder="e.g. GST registered, regular scheme; sells to businesses and consumers"></label>
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
-      ${c.legal_name ? bankSection(accounts, null) : ""}</div>`;
+      ${c.legal_name ? bankSection(accounts, null) : ""}</div>
+      <div class="panel" style="margin-top:16px">${rulesSection(rules, c.country)}</div>`;
   },
   async activity() {
     const rows = await api("/api/activity");
@@ -285,6 +289,8 @@ function renderDetail(d) {
       ${i.status !== "needs_review" ? `<button class="btn" data-status="needs_review">Back to review</button>` : ""}
     </div>
 
+    ${checksSection(d)}
+
     <h2>Line items</h2>
     ${d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr></thead><tbody>
       ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td><td class="num">${l.quantity ?? ""}</td>
@@ -323,6 +329,40 @@ function renderDetail(d) {
     if (confirm("Remove this payment? It stays in the history log."))
       write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Payment removed");
   });
+}
+
+// ---------- tax rules and checks ----------
+
+const safeUrl = u => /^https?:\/\//.test(u) ? esc(u) : "";
+
+function rulesSection(rules, home) {
+  const show = v => Array.isArray(v) ? `<ul>${v.map(x => `<li>${show(x)}</li>`).join("")}</ul>`
+    : v && typeof v === "object" ? Object.entries(v).map(([k, x]) => `${esc(k.replace(/_/g, " "))}: ${show(x)}`).join(" · ")
+    : esc(v);
+  return `<h2>Tax rules</h2>
+    <p class="bar" style="display:block">Claude works these out from your country and tax situation, re-checks them yearly
+      or when an invoice does not fit, and checks every invoice against them. They are not tax advice.</p>
+    ${home && !rules.some(r => r.country === home) ? `<div class="flags">No rules for ${esc(home)} yet. Ask Claude to set up the tax rules.</div>` : ""}
+    ${rules.map(r => `<details style="margin-bottom:8px"><summary style="cursor:pointer">
+        <strong>${esc(r.country)}</strong> · ${esc(r.rules.tax_name)} · checked ${esc(r.checked_on)} by ${esc(r.updated_by)}</summary>
+      <div style="font-size:13px;margin-top:6px">
+        ${Object.entries(r.rules).filter(([k]) => !["country", "sources", "tax_name"].includes(k))
+          .map(([k, v]) => `<p style="margin:6px 0"><strong>${esc(k.replace(/_/g, " "))}</strong>: ${show(v)}</p>`).join("")}
+        ${(r.rules.sources || []).length ? `<p><strong>sources</strong>: ${r.rules.sources.map(u => safeUrl(u)
+          ? `<a href="${safeUrl(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>` : "").join(" · ")}</p>` : ""}
+      </div></details>`).join("")}`;
+}
+
+function checksSection(d) {
+  const i = d.invoice;
+  if (!d.checks.length && !i.tax_scenario) return "";
+  const pill = { pass: "approved", warn: "needs_review", fail: "overdue" };
+  return `<h2>Tax checks</h2>
+    ${i.tax_scenario ? `<p style="margin:4px 0 8px">${esc(i.tax_scenario)}</p>` : ""}
+    ${d.checks.length ? `<div class="table-wrap"><table><tbody>${d.checks.map(c => `<tr>
+      <td><span class="pill ${pill[c.result]}">${esc(c.result)}</span></td>
+      <td style="white-space:normal">${esc(c.rule)}${c.detail ? `<br><span class="bar">${esc(c.detail)}</span>` : ""}</td>
+      <td>${esc(c.country)}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
 }
 
 // ---------- bank accounts ----------

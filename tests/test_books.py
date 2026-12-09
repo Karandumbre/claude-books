@@ -22,6 +22,8 @@ def cli(argv):
 
 EXAMPLE = json.loads((ROOT / "examples" / "sample-invoice.json").read_text())
 SAMPLE = {**EXAMPLE, "seller": {k: v for k, v in EXAMPLE["seller"].items() if k != "bank"}}  # bank tested separately
+NL_RULES = {"tax_name": "VAT (btw)", "rates": [{"rate": 21}, {"rate": 9}, {"rate": 0}],
+            "invoice_must_show": ["number", "date"], "sources": ["https://www.belastingdienst.nl/"]}
 IBAN_A, IBAN_B = "GB82 WEST 1234 5698 7654 32", "DE89 3704 0044 0532 0130 00"
 COMPANY = {"legal_name": "Tulip Trading B.V.", "other_names": "Tulip Trading;Tulip BV",
            "tax_id": "NL852143567B01", "country": "NL", "base_currency": "EUR"}
@@ -33,6 +35,7 @@ class BooksTest(unittest.TestCase):
         self.db = Path(self.tmp.name) / "books.db"
         self.conn = books.connect(self.db)
         books.set_company(self.conn, COMPANY, "Karan")
+        books.set_rules(self.conn, "NL", NL_RULES, "claude")
 
     def tearDown(self):
         self.conn.close()
@@ -255,6 +258,59 @@ class BooksTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli(["--db", str(self.db), "bank", "verify", "1"])
 
+    # ----- country rules and tax checks -----
+
+    def test_missing_rules_for_company_country_is_flagged(self):
+        self.conn.execute("DELETE FROM country_rules"); self.conn.commit()
+        self.assertEqual(books.ingest(self.conn, SAMPLE)["flags"], "no tax rules saved for NL yet, so tax was not checked")
+
+    def test_rules_validation(self):
+        for bad, msg in [({"rates": []}, "missing"), ({**NL_RULES, "rates": "21%"}, "rates"),
+                         ({**NL_RULES, "sources": ["javascript:alert(1)"]}, "sources"), ([], "object")]:
+            with self.assertRaisesRegex(ValueError, msg):
+                books.set_rules(self.conn, "NO", bad, "claude")
+        with self.assertRaisesRegex(ValueError, "country"):
+            books.set_rules(self.conn, "Norway", NL_RULES, "claude")
+
+    def test_rules_replaced_and_logged(self):
+        books.set_rules(self.conn, "nl", {**NL_RULES, "record_retention_years": 7}, "claude")
+        r = books.get_rules(self.conn, "NL")
+        self.assertEqual((r["rules"]["record_retention_years"], r["rules"]["country"]), (7, "NL"))
+        self.assertEqual([x["country"] for x in books.list_rules(self.conn)], ["NL"])
+        actions = [a[0] for a in self.conn.execute("SELECT action FROM audit_log WHERE action LIKE 'tax rules%' ORDER BY id")]
+        self.assertEqual(actions, ["tax rules added", "tax rules updated"])
+
+    def test_checks_become_flags(self):
+        checks = [{"rule": "rate fits supply", "result": "pass", "country": "NL"},
+                  {"rule": "reverse charge wording", "result": "warn", "detail": "missing", "country": "NL"},
+                  {"rule": "supplier VAT number", "result": "fail"}]
+        row = books.ingest(self.conn, {**SAMPLE, "tax_scenario": "import of goods", "checks": checks})
+        self.assertEqual(row["flags"], "WARN reverse charge wording: missing; FAIL supplier VAT number")
+        self.assertEqual(row["tax_scenario"], "import of goods")
+        stored = books.get_invoice(self.conn, row["id"])["checks"]
+        self.assertEqual([c["result"] for c in stored], ["fail", "warn", "pass"])
+
+    def test_bad_check_refuses_invoice(self):
+        with self.assertRaisesRegex(ValueError, r"checks\[1\].result"):
+            books.ingest(self.conn, {**SAMPLE, "checks": [{"rule": "x", "result": "ok"}]})
+
+    def test_taxcheck_replaces_checks(self):
+        row = books.ingest(self.conn, {**SAMPLE, "checks": [{"rule": "x", "result": "fail"}]})
+        d = books.set_checks(self.conn, row["id"], {"tax_scenario": "domestic", "checks": [{"rule": "x", "result": "pass"}]}, "claude")
+        self.assertEqual((d["invoice"]["flags"], d["invoice"]["tax_scenario"]), ("", "domestic"))
+        self.assertEqual(d["history"][0]["action"], "tax checked")
+
+    def test_cli_rules_and_taxcheck(self):
+        f = Path(self.tmp.name) / "no.json"
+        f.write_text(json.dumps({"tax_name": "MVA", "rates": [{"rate": 25}], "invoice_must_show": ["MVA number"]}))
+        self.assertEqual(cli(["--db", str(self.db), "rules", "NO", str(f)]), 0)
+        self.assertEqual(books.get_rules(self.conn, "NO")["rules"]["tax_name"], "MVA")
+        self.assertEqual(cli(["--db", str(self.db), "rules"]), 0)
+        inv = books.ingest(self.conn, SAMPLE)
+        f.write_text(json.dumps({"checks": [{"rule": "y", "result": "warn"}]}))
+        self.assertEqual(cli(["--db", str(self.db), "taxcheck", str(inv["id"]), str(f)]), 0)
+        self.assertEqual(books.get_row(self.conn, inv["id"])["flags"], "WARN y")
+
     def test_cli_update_sends_back_to_review(self):
         inv = books.ingest(self.conn, SAMPLE)
         books.set_status(self.conn, inv["id"], "approved", "Priya")
@@ -268,6 +324,8 @@ class MigrationTest(unittest.TestCase):
             db = Path(tmp) / "books.db"
             old = sqlite3.connect(db)
             old.executescript("""
+              CREATE TABLE company (id INTEGER PRIMARY KEY CHECK (id = 1), legal_name TEXT NOT NULL, other_names TEXT,
+                tax_id TEXT, registration_no TEXT, address TEXT, country TEXT, base_currency TEXT NOT NULL DEFAULT 'USD', email TEXT);
               CREATE TABLE parties (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, email TEXT, tax_id TEXT);
               CREATE TABLE invoices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, party_id INTEGER NOT NULL, number TEXT NOT NULL,
                 issue_date TEXT NOT NULL, due_date TEXT, currency TEXT NOT NULL DEFAULT 'USD', subtotal_cents INTEGER NOT NULL,
@@ -281,6 +339,7 @@ class MigrationTest(unittest.TestCase):
             with contextlib.closing(books.connect(db)) as conn:
                 self.assertEqual([c["role"] for c in books.list_contacts(conn)], ["both", "customer", "vendor"])
                 self.assertEqual(len(books.list_invoices(conn)), 4)  # views rebuilt over migrated tables
+                self.assertEqual(books.set_company(conn, {"legal_name": "X", "tax_regime": "GST regular"}, "K")["tax_regime"], "GST regular")
 
 
 class DashboardTest(unittest.TestCase):
@@ -290,6 +349,7 @@ class DashboardTest(unittest.TestCase):
         cls.db = Path(cls.tmp.name) / "books.db"
         with contextlib.closing(books.connect(cls.db)) as c:
             books.set_company(c, COMPANY, "Karan")
+            books.set_rules(c, "NL", NL_RULES, "claude")
             cls.inv = books.ingest(c, SAMPLE)
         (books.files_dir(cls.db) / "a.txt").write_text("original")
         cls.server = dashboard.make_server(cls.db, 0)
@@ -345,6 +405,10 @@ class DashboardTest(unittest.TestCase):
         code, body = self.req(path, {"status": "verified", "note": "bank letter", "actor": "Priya"})
         self.assertEqual((code, json.loads(body)["status"]), (200, "verified"))
         self.assertEqual(len(json.loads(self.req("/api/bank-accounts")[1])), 1)
+
+    def test_rules_api(self):
+        rules = json.loads(self.req("/api/rules")[1])
+        self.assertEqual((rules[0]["country"], rules[0]["rules"]["tax_name"]), ("NL", "VAT (btw)"))
 
     def test_files_cannot_escape_folder(self):
         self.assertEqual(self.req("/files/a.txt"), (200, b"original"))

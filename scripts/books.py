@@ -14,6 +14,8 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py contact new field=value ... | contact ID [field=value ...]
   books.py bank list [company|CONTACT_ID]
   books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=...]
+  books.py rules [COUNTRY] | rules COUNTRY rules.json   (show, or save Claude's rules for a country)
+  books.py taxcheck ID checks.json                      (replace an invoice's tax checks)
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
@@ -34,7 +36,8 @@ EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
             "subtotal", "tax", "total", "notes")
 ROLES = ("customer", "vendor", "both")
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
-                  "country", "base_currency", "email")
+                  "country", "base_currency", "email", "tax_regime")
+CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
                   "payment_terms_days", "currency", "notes")
 BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
@@ -45,7 +48,9 @@ NEW_COLUMNS = {
     "parties": [("role", "TEXT NOT NULL DEFAULT 'vendor' CHECK (role IN ('customer', 'vendor', 'both'))"),
                 ("address", "TEXT"), ("country", "TEXT"), ("payment_terms_days", "INTEGER"),
                 ("currency", "TEXT"), ("notes", "TEXT")],
-    "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)")],
+    "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
+                 ("tax_scenario", "TEXT")],
+    "company": [("tax_regime", "TEXT")],
 }
 
 
@@ -247,6 +252,8 @@ def ingest(conn, data, actor="claude"):
     check(lambda: clean_field("country", counterparty.get("country")))
     seller_bank = (data.get("seller") or {}).get("bank")
     bank = check(lambda: clean_bank(seller_bank, "seller.bank.")) if seller_bank else None
+    tax_checks = check(lambda: clean_checks(data.get("checks") or [])) or []
+    scenario = str(data.get("tax_scenario") or "").strip() or None
     number = str(data.get("number") or "").strip()
     if not number:
         errors.append("number: required")
@@ -305,6 +312,7 @@ def ingest(conn, data, actor="claude"):
             "INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents) VALUES (?,?,?,?,?)",
             [(inv_id, *l) for l in lines])
         log(conn, actor, inv_id, "created", {"source_file": source})
+        write_checks(conn, inv_id, tax_checks, scenario)
         if bank:  # the seller's account: the vendor's on a bill, ours on an invoice we sent
             owner = pid if kind == "payable" else None
             acct = find_account(conn, owner, bank, include_retired=True)
@@ -625,6 +633,94 @@ def set_bank_status(conn, account_id, status, actor, note=None):
     return get_bank_account(conn, account_id)
 
 
+# ---------- country rules and tax checks ----------
+
+RULES_REQUIRED = ("tax_name", "rates", "invoice_must_show")
+
+
+def set_rules(conn, country, rules, actor):
+    """Save the rules Claude worked out for one country, replacing earlier ones."""
+    actor = to_actor(actor)
+    country = clean_field("country", country)
+    if not country:
+        raise ValueError("country: required")
+    if not isinstance(rules, dict):
+        raise ValueError("rules: must be a JSON object")
+    missing = [k for k in RULES_REQUIRED if not rules.get(k)]
+    if missing:
+        raise ValueError(f"rules: missing {', '.join(missing)}")
+    for key in ("rates", "invoice_must_show"):
+        if not isinstance(rules[key], list):
+            raise ValueError(f"rules.{key}: must be a list")
+    sources = rules.get("sources") or []
+    if not isinstance(sources, list) or not all(str(u).startswith(("https://", "http://")) for u in sources):
+        raise ValueError("rules.sources: a list of http(s) links")
+    rules = {**rules, "country": country}
+    before = get_rules(conn, country)
+    with conn:
+        conn.execute("""INSERT INTO country_rules(country, rules, checked_on, updated_by)
+                        VALUES (?, ?, date('now'), ?)
+                        ON CONFLICT(country) DO UPDATE SET rules = excluded.rules,
+                          checked_on = excluded.checked_on, updated_by = excluded.updated_by""",
+                     (country, json.dumps(rules, ensure_ascii=False), actor))
+        log(conn, actor, None, "tax rules updated" if before else "tax rules added",
+            {"country": country, "sources": sources})
+    return get_rules(conn, country)
+
+
+def get_rules(conn, country):
+    row = conn.execute("SELECT * FROM country_rules WHERE country = ?",
+                       (str(country or "").strip().upper(),)).fetchone()
+    return {**dict(row), "rules": json.loads(row["rules"])} if row else None
+
+
+def list_rules(conn):
+    return [{"country": r["country"], "checked_on": r["checked_on"], "updated_by": r["updated_by"],
+             "tax_name": json.loads(r["rules"]).get("tax_name")}
+            for r in conn.execute("SELECT * FROM country_rules ORDER BY country")]
+
+
+def clean_checks(checks):
+    if not isinstance(checks, list):
+        raise ValueError("checks: must be a list")
+    rows = []
+    for n, c in enumerate(checks, 1):
+        f = f"checks[{n}]"
+        if not isinstance(c, dict):
+            raise ValueError(f"{f}: must be an object with rule, result, detail")
+        rule = str(c.get("rule") or "").strip()
+        if not rule:
+            raise ValueError(f"{f}.rule: required")
+        if c.get("result") not in CHECK_RESULTS:
+            raise ValueError(f"{f}.result: one of pass, warn, fail")
+        rows.append((rule, c["result"], str(c.get("detail") or "").strip() or None,
+                     clean_field("country", c.get("country"))))
+    return rows
+
+
+def write_checks(conn, inv_id, rows, scenario):
+    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ?", (inv_id,))
+    conn.executemany("INSERT INTO invoice_checks(invoice_id, rule, result, detail, country) VALUES (?,?,?,?,?)",
+                     [(inv_id, *r) for r in rows])
+    if scenario is not None:
+        conn.execute("UPDATE invoices SET tax_scenario = ? WHERE id = ?", (scenario, inv_id))
+
+
+def set_checks(conn, inv_id, data, actor):
+    """Replace an invoice's tax checks, e.g. after the rules were refreshed."""
+    actor = to_actor(actor)
+    get_row(conn, inv_id)
+    if not isinstance(data, dict):
+        raise ValueError('expected {"tax_scenario": "...", "checks": [...]}')
+    rows = clean_checks(data.get("checks") or [])
+    scenario = str(data.get("tax_scenario") or "").strip() or None
+    with conn:
+        write_checks(conn, inv_id, rows, scenario)
+        log(conn, actor, inv_id, "tax checked",
+            {"tax_scenario": scenario, "warn_or_fail": [r[0] for r in rows if r[1] != "pass"]})
+    return get_invoice(conn, inv_id)
+
+
 # ---------- reads ----------
 
 def get_row(conn, inv_id):
@@ -640,6 +736,7 @@ def get_invoice(conn, inv_id):
         "invoice": (row := get_row(conn, inv_id)),
         "pay_to": get_bank_account(conn, row["pay_to_account_id"]) if row["pay_to_account_id"] else None,
         "lines": q("SELECT * FROM line_items WHERE invoice_id = ? ORDER BY id"),
+        "checks": q("SELECT * FROM invoice_checks WHERE invoice_id = ? ORDER BY result = 'pass', result = 'warn', id"),
         "payments": q("SELECT * FROM payments WHERE invoice_id = ? ORDER BY paid_on, id"),
         "history": q("SELECT * FROM audit_log WHERE invoice_id = ? ORDER BY id DESC"),
     }
@@ -680,6 +777,10 @@ def recent_activity(conn, limit=200):
 
 # ---------- CLI ----------
 
+def read_input(file):
+    return sys.stdin.read() if file == "-" else Path(file).read_text()
+
+
 def parse_changes(items):
     changes = dict(c.split("=", 1) for c in items if "=" in c)
     if len(changes) != len(items):
@@ -707,6 +808,8 @@ def main(argv=None):
     p.add_argument("owner", nargs="?", default="company", help="company, or a contact id")
     p.add_argument("changes", nargs="*", help="field=value")
     # No verify command on purpose: only a person verifies bank details, in the dashboard.
+    p = sub.add_parser("rules"); p.add_argument("country", nargs="?"); p.add_argument("file", nargs="?", help="JSON, or -")
+    p = sub.add_parser("taxcheck"); p.add_argument("id", type=int); p.add_argument("file", help="JSON, or -")
     # No approve/reject command on purpose: approval is the bookkeeper's job, in the dashboard.
     a = ap.parse_args(argv)
     db = db_path(a.db)
@@ -714,6 +817,8 @@ def main(argv=None):
     conn = None
     try:
         if a.cmd == "query":
+            if db.exists():
+                connect(db).close()  # bring tables and views up to date with this version first
             conn = connect(db, readonly=True)
             out = [dict(r) for r in conn.execute(a.sql)]
         else:
@@ -722,8 +827,7 @@ def main(argv=None):
                 out = {"database": str(db.resolve()), "invoice_files": str(files_dir(db)),
                        "company": get_company(conn) or "not set up: ask the user for it, then run books.py company"}
             elif a.cmd == "ingest":
-                text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text()
-                data = json.loads(text)
+                data = json.loads(read_input(a.file))
                 if not isinstance(data, list):
                     out = ingest(conn, data, a.actor)
                 else:  # each invoice saved or refused on its own, so one bad one does not hide the rest
@@ -756,6 +860,15 @@ def main(argv=None):
                     out = save_contact(conn, int(a.id), parse_changes(a.changes), a.actor)
                 else:
                     out = get_contact(conn, int(a.id))
+            elif a.cmd == "rules":
+                if a.file:
+                    out = set_rules(conn, a.country, json.loads(read_input(a.file)), a.actor)
+                elif a.country:
+                    out = get_rules(conn, a.country) or f"no rules saved for {a.country.upper()}"
+                else:
+                    out = list_rules(conn)
+            elif a.cmd == "taxcheck":
+                out = set_checks(conn, a.id, json.loads(read_input(a.file)), a.actor)
             elif a.cmd == "bank":
                 if a.owner != "company" and not a.owner.isdigit():
                     raise ValueError("bank: owner is company or a contact id")

@@ -51,10 +51,22 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 | Reports | Aging (not yet due, 1–30, 31–60, 61–90, 90+ days), cash in and out by month, invoiced by month. |
 | Contacts | Customers and vendors with tax ID, country, payment terms, bank accounts and their invoices. Add or correct them. |
 | Activity | Every change, newest first. |
-| Settings | Your company profile and bank accounts. |
+| Settings | Your company profile, bank accounts, and the tax rules Claude is using. |
 
 To share the books within a team, put the `books/` folder somewhere everyone's Claude can reach
 (a shared drive). SQLite handles a few people well; it is not meant for many people writing at once.
+
+## Tax rules for any country
+
+There are no built-in country packs. At setup Claude asks about your tax situation (registered or not, which scheme,
+who you sell to), researches the current rules for your country, preferring the tax authority's own pages, and saves
+them with their sources. Every invoice is then checked against those saved rules: rates, required invoice details,
+tax ID formats, reverse charge and e-invoicing requirements. Anything doubtful shows as a warning for the bookkeeper.
+Claude refreshes the rules when they are a year old or an invoice does not fit them.
+
+This works for any country, from a Dutch BV to an Indian shop registered for GST. The checks help a bookkeeper catch
+mistakes; they are not tax advice, and Claude's research can be wrong. You can read the rules and their sources under
+Settings.
 
 ## Command line
 

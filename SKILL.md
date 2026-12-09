@@ -26,8 +26,70 @@ tax ID (GSTIN, MVA number, ...), country, and main currency. Then save it:
 
 `books.py company legal_name="Tulip Trading B.V." "other_names=Tulip Trading;Tulip BV" tax_id="NL852143567B01" country=NL base_currency=EUR`
 
-Other fields: registration_no, address, email. Run `books.py company` to see it, and the same command with
+Other fields: registration_no, address, email, tax_regime. Run `books.py company` to see it, and the same command with
 field=value to change it. This profile is how payables and receivables are told apart, so do not skip it.
+
+## Tax rules for any country
+
+There are no built-in rule packs. You work out the rules for the company's country yourself, save them,
+and check every invoice against what you saved, so all invoices are judged the same way.
+
+**Setting up** (right after the company profile, and whenever `books.py rules` has no entry for the company's country):
+
+1. Ask about the tax situation in plain words and save it as `tax_regime`. For example: registered for VAT/GST or not;
+   which scheme (India: regular or composition; small-business exemptions such as NL's KOR); goods or services;
+   selling to businesses, consumers or both; buying or selling abroad.
+2. Research the current rules for that country and situation. Use web search when you have it, preferring the
+   tax authority's own pages, and put the links in `sources`. Without web access, use what you know, write
+   "not verified online" in `notes`, and tell the user.
+3. Save them: `books.py rules NL rules.json`. Required keys: `tax_name`, `rates`, `invoice_must_show`. Add whatever
+   else applies, for example:
+
+```json
+{
+  "tax_name": "VAT (btw)",
+  "rates": [{"rate": 21, "applies_to": "standard"}, {"rate": 9, "applies_to": "food, books, some services"},
+            {"rate": 0, "applies_to": "intra-EU supplies to businesses, exports"}],
+  "tax_id": {"name": "btw-id", "pattern": "NL + 9 digits + B + 2 digits", "example": "NL123456789B01"},
+  "invoice_must_show": ["sequential number", "issue date", "supplier name, address, VAT number",
+                        "customer name and address", "VAT rate and amount per rate"],
+  "cross_border": [{"case": "services bought from a business abroad",
+                    "treatment": "reverse charge: no foreign VAT on the invoice; declare Dutch VAT yourself"}],
+  "e_invoicing": "what is mandatory, for whom, from when",
+  "record_retention_years": 7,
+  "notes": "assumptions, anything uncertain",
+  "sources": ["https://..."]
+}
+```
+
+4. Show the user a short plain-language summary of what you saved, and say these are checks to help them, not tax advice.
+
+**Keeping them current:** research again and save when `checked_on` is more than a year old, when an invoice shows a
+rate or situation the saved rules do not cover, or when the user says something changed. Afterwards, re-check the
+invoices still waiting for review with `books.py taxcheck`.
+
+**Other countries:** when an invoice comes from or goes to another country, the main treatment comes from the company's
+own country rules (`cross_border`). If you also need the other country's details (its tax ID format, its rates when
+foreign tax was charged), save rules for that country too.
+
+**Checking each invoice:** add `tax_scenario` and `checks` to the invoice JSON before ingesting it:
+
+```json
+"tax_scenario": "service bought from a Norwegian business (outside the EU) by an NL business: reverse charge",
+"checks": [
+  {"rule": "no foreign VAT charged", "result": "pass", "country": "NL"},
+  {"rule": "reverse charge wording", "result": "warn", "country": "NL",
+   "detail": "invoice does not state that VAT is reverse charged"}
+]
+```
+
+- `tax_scenario`: domestic or cross-border, goods or services, business or consumer buyer, and who pays the tax.
+- Check against the saved rules only: required fields, whether the rate fits this kind of supply, the tax amount,
+  both parties' tax ID formats, wording that must appear, e-invoicing requirements (for example an IRN and QR code
+  on Indian e-invoices above the threshold). If a rule you need is missing, update the rules first.
+- `fail`: clearly breaks a saved rule. `warn`: likely wrong, or you cannot confirm it. `pass`: checked and fine.
+  `warn` and `fail` show as flags for the bookkeeper. Say why in `detail`.
+- To redo an invoice's checks: `books.py taxcheck 12 checks.json` with the same two keys. It replaces the old checks.
 
 ## Adding an invoice the user uploads
 
@@ -149,7 +211,7 @@ not included (and how many there are).
   current_cents, d1_30_cents, d31_60_cents, d61_90_cents, d90_plus_cents, plus open_cents, open_invoices.
 - `monthly_billed`: month, kind, currency, invoices, billed_cents.
 - `monthly_cash`: month, kind, currency, paid_cents (receivable = money in, payable = money out).
-- Tables: `company`, `parties` (contacts), `bank_accounts` (party_id empty = ours; status unverified, verified,
+- Tables: `company`, `country_rules`, `invoice_checks`, `parties` (contacts), `bank_accounts` (party_id empty = ours; status unverified, verified,
   retired), `invoices` (pay_to_account_id), `line_items`, `payments`, `audit_log` (who changed what, when, in UTC).
 
 Examples:

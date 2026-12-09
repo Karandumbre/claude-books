@@ -76,6 +76,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.list_contacts(conn))
             if m := re.fullmatch(r"/api/contacts/(\d+)", path):
                 return self.send(200, books.get_contact(conn, int(m[1])))
+            if path == "/api/rules":
+                return self.send(200, [books.get_rules(conn, r["country"]) for r in books.list_rules(conn)])
             if path == "/api/bank-accounts":  # ?party=ID for a contact, none for our company
                 party = q.get("party")
                 return self.send(200, books.list_bank_accounts(conn, int(party) if party and party.isdigit() else None))
