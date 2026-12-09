@@ -1,6 +1,19 @@
 {
-  "kind": "payable",
-  "party": "Acme Supplies Ltd",
+  "seller": {
+    "name": "Acme Supplies Ltd",
+    "tax_id": "GB123456789",
+    "country": "GB",
+    "bank": {
+      "iban": "GB82 WEST 1234 5698 7654 32",
+      "bic": "WESTGB2L",
+      "bank_name": "Westminster Bank"
+    }
+  },
+  "buyer": {
+    "name": "Tulip Trading B.V.",
+    "tax_id": "NL 8521.43.567.B01",
+    "country": "NL"
+  },
   "number": "INV-1042",
   "issue_date": "2026-11-28",
   "due_date": "2026-12-28",
@@ -10,7 +23,17 @@
   "total": "1416.00",
   "notes": "PO 7781",
   "lines": [
-    {"description": "Steel brackets", "quantity": "100", "unit_price": "10.00", "amount": "1000.00"},
-    {"description": "Delivery", "quantity": "1", "unit_price": "200.00", "amount": "200.00"}
+    {
+      "description": "Steel brackets",
+      "quantity": "100",
+      "unit_price": "10.00",
+      "amount": "1000.00"
+    },
+    {
+      "description": "Delivery",
+      "quantity": "1",
+      "unit_price": "200.00",
+      "amount": "200.00"
+    }
   ]
 }

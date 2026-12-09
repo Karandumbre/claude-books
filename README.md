@@ -28,8 +28,12 @@ Ask Claude in a project folder:
 
 > Here's a bill from Acme, add it to the books. *(attach the PDF)*
 
+The first time, Claude asks for your company's name, VAT number or tax ID, country and main currency.
+It compares every invoice's seller and buyer with these to decide, without guessing, whether it is a
+bill you owe (payable) or an invoice you sent (receivable). If neither side matches, it asks you.
+
 Claude creates `books/books.db` (or the path in `$BOOKS_DB`), copies the file into `books/invoices/`,
-and saves the invoice as **needs review**.
+adds the vendor or customer to your contacts, and saves the invoice as **needs review**.
 
 Then open the dashboard (or ask Claude to start it):
 
@@ -45,7 +49,9 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 | Payables / Receivables | Approved bills and invoices, with balance, due date and overdue days. Record or remove payments. |
 | All invoices | Everything, including rejected ones. |
 | Reports | Aging (not yet due, 1–30, 31–60, 61–90, 90+ days), cash in and out by month, invoiced by month. |
+| Contacts | Customers and vendors with tax ID, country, payment terms, bank accounts and their invoices. Add or correct them. |
 | Activity | Every change, newest first. |
+| Settings | Your company profile and bank accounts. |
 
 To share the books within a team, put the `books/` folder somewhere everyone's Claude can reach
 (a shared drive). SQLite handles a few people well; it is not meant for many people writing at once.
@@ -68,6 +74,10 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 - Arithmetic checks (line items vs subtotal, subtotal + tax vs total, quantity x price, due before issue,
   overpaid) show as warnings on the invoice instead of blocking it, so a person decides.
 - Duplicates (same kind, party and number) are refused.
+- Bank details read from an invoice start **unverified**. Only a person can verify them, with a note on how they
+  were confirmed. If a vendor's invoice asks for payment to a different account from the verified one, it is
+  flagged **BANK DETAILS CHANGED**, the classic invoice-fraud pattern. IBANs and BICs are checked for format and
+  check digits. Account numbers are never edited in place: the old one is retired and kept for the record.
 - Money is stored as integer cents. Amounts in different currencies are never added together.
 - The dashboard listens on 127.0.0.1 only, rejects requests for other host names, and only accepts
   JSON posts, so other websites open in your browser cannot change your books. It has no login:
@@ -76,7 +86,7 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 ## What it does not do
 
-It tracks invoices, bills and payments. It is not full accounting: no double-entry ledger, chart of accounts,
+It tracks invoices, bills, payments and contacts. It is not full accounting: no double-entry ledger, chart of accounts,
 bank reconciliation, tax returns, or multi-company support. Line items cannot be edited in the dashboard
 (header fields and totals can).
 

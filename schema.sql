@@ -2,11 +2,32 @@
 -- Money is stored as integer cents to avoid floating-point rounding.
 PRAGMA foreign_keys = ON;
 
+-- The business these books belong to. One row. Used to tell payables from receivables.
+CREATE TABLE IF NOT EXISTS company (
+  id              INTEGER PRIMARY KEY CHECK (id = 1),
+  legal_name      TEXT NOT NULL,
+  other_names     TEXT,            -- one per line: trading names and spellings seen on invoices
+  tax_id          TEXT,            -- VAT number, GSTIN or other tax ID, stored without spaces or dots
+  registration_no TEXT,
+  address         TEXT,
+  country         TEXT,            -- ISO 3166 two-letter code
+  base_currency   TEXT NOT NULL DEFAULT 'USD',
+  email           TEXT
+);
+
+-- Contacts: customers, vendors, or both.
+-- Columns after tax_id are added to older databases by books.migrate().
 CREATE TABLE IF NOT EXISTS parties (
-  id      INTEGER PRIMARY KEY,
-  name    TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  email   TEXT,
-  tax_id  TEXT
+  id                 INTEGER PRIMARY KEY,
+  name               TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  email              TEXT,
+  tax_id             TEXT,
+  role               TEXT NOT NULL DEFAULT 'vendor' CHECK (role IN ('customer', 'vendor', 'both')),
+  address            TEXT,
+  country            TEXT,
+  payment_terms_days INTEGER,
+  currency           TEXT,
+  notes              TEXT
 );
 
 CREATE TABLE IF NOT EXISTS invoices (
@@ -25,7 +46,32 @@ CREATE TABLE IF NOT EXISTS invoices (
   source_file    TEXT,
   notes          TEXT,
   created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  side_check     TEXT,  -- how kind was confirmed: 'tax_id', 'name', or 'unconfirmed'
+  pay_to_account_id INTEGER REFERENCES bank_accounts(id),  -- the account the invoice asks to be paid into
   UNIQUE (kind, party_id, number)
+);
+
+-- Bank accounts of our company (party_id NULL) and of contacts.
+-- Numbers are never edited: a changed account is a new row, and the old one is retired.
+-- Only a person can mark an account verified; one read from an invoice starts unverified.
+CREATE TABLE IF NOT EXISTS bank_accounts (
+  id                INTEGER PRIMARY KEY,
+  party_id          INTEGER REFERENCES parties(id),
+  account_holder    TEXT,
+  bank_name         TEXT,
+  iban              TEXT,
+  account_number    TEXT,
+  bic               TEXT,
+  bank_code         TEXT,   -- sort code, routing number, IFSC, ...
+  currency          TEXT,
+  status            TEXT NOT NULL DEFAULT 'unverified' CHECK (status IN ('unverified', 'verified', 'retired')),
+  source            TEXT NOT NULL CHECK (source IN ('person', 'invoice')),
+  source_invoice_id INTEGER REFERENCES invoices(id) ON DELETE SET NULL,
+  verified_by       TEXT,
+  verified_at       TEXT,
+  verify_note       TEXT,   -- how it was confirmed, e.g. "called vendor on number from contract"
+  created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CHECK (iban IS NOT NULL OR account_number IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS line_items (
@@ -60,6 +106,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status, kind);
 CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_audit_invoice ON audit_log(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_bank_party ON bank_accounts(party_id);
 
 -- One row per invoice with paid amount, balance, overdue days and review flags.
 DROP VIEW IF EXISTS invoice_view;
@@ -69,7 +116,8 @@ SELECT
   i.subtotal_cents, i.tax_cents, i.total_cents,
   COALESCE(pay.paid, 0)                 AS paid_cents,
   i.total_cents - COALESCE(pay.paid, 0) AS balance_cents,
-  i.status, i.source_file, i.notes, i.created_at,
+  i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
+  i.pay_to_account_id, ba.status AS pay_to_status,
   CASE WHEN COALESCE(pay.paid, 0) = 0 THEN 'unpaid'
        WHEN COALESCE(pay.paid, 0) < i.total_cents THEN 'partial'
        ELSE 'paid' END AS payment_state,
@@ -82,10 +130,18 @@ SELECT
     CASE WHEN li.bad > 0 THEN 'a line amount is not quantity x unit price; ' ELSE '' END ||
     CASE WHEN i.due_date < i.issue_date THEN 'due date is before issue date; ' ELSE '' END ||
     CASE WHEN COALESCE(pay.paid, 0) > i.total_cents THEN 'overpaid; ' ELSE '' END ||
-    CASE WHEN i.total_cents <= 0 THEN 'total is zero or negative; ' ELSE '' END,
+    CASE WHEN i.total_cents <= 0 THEN 'total is zero or negative; ' ELSE '' END ||
+    CASE WHEN i.side_check = 'unconfirmed' AND i.status = 'needs_review' THEN 'payable or receivable not confirmed against your company details; ' ELSE '' END ||
+    CASE WHEN ba.status = 'retired' THEN 'asks for payment to a retired bank account; '
+         WHEN ba.status = 'unverified' AND EXISTS (
+           SELECT 1 FROM bank_accounts v WHERE v.party_id IS ba.party_id AND v.status = 'verified' AND v.id <> ba.id)
+         THEN 'BANK DETAILS CHANGED: not the verified account on file. Confirm using contact details you already had before paying; '
+         WHEN ba.status = 'unverified' THEN 'bank account not verified yet; '
+         ELSE '' END,
   '; ') AS flags
 FROM invoices i
 JOIN parties p ON p.id = i.party_id
+LEFT JOIN bank_accounts ba ON ba.id = i.pay_to_account_id
 LEFT JOIN (SELECT invoice_id, SUM(amount_cents) AS paid FROM payments GROUP BY invoice_id) pay
   ON pay.invoice_id = i.id
 LEFT JOIN (

@@ -9,6 +9,11 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py pay ID --amount 120.50 [--date YYYY-MM-DD] [--method] [--reference]
   books.py summary
   books.py query "SELECT ... FROM invoice_view"   (read-only)
+  books.py company [field=value ...]   (show, or set the business these books belong to)
+  books.py contacts
+  books.py contact new field=value ... | contact ID [field=value ...]
+  books.py bank list [company|CONTACT_ID]
+  books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=...]
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
@@ -16,6 +21,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sqlite3
 import sys
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -26,6 +32,21 @@ KINDS = ("payable", "receivable")
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
             "subtotal", "tax", "total", "notes")
+ROLES = ("customer", "vendor", "both")
+COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
+                  "country", "base_currency", "email")
+CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
+                  "payment_terms_days", "currency", "notes")
+BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
+
+# Columns added after the first release. schema.sql creates new databases complete;
+# migrate() adds these to older ones before the views (which use them) are rebuilt.
+NEW_COLUMNS = {
+    "parties": [("role", "TEXT NOT NULL DEFAULT 'vendor' CHECK (role IN ('customer', 'vendor', 'both'))"),
+                ("address", "TEXT"), ("country", "TEXT"), ("payment_terms_days", "INTEGER"),
+                ("currency", "TEXT"), ("notes", "TEXT")],
+    "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)")],
+}
 
 
 def db_path(arg=None):
@@ -47,10 +68,28 @@ def connect(db, readonly=False):
         db.parent.mkdir(parents=True, exist_ok=True)
         files_dir(db).mkdir(exist_ok=True)
         conn = sqlite3.connect(db)
+        migrate(conn)
         conn.executescript(SCHEMA.read_text())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def migrate(conn):
+    for table, columns in NEW_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if not have:
+            continue  # new database
+        for name, decl in columns:
+            if name in have:
+                continue
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            if (table, name) == ("parties", "role"):  # derive roles from existing invoices
+                conn.execute("""UPDATE parties SET role = CASE
+                    WHEN (SELECT COUNT(DISTINCT kind) FROM invoices WHERE party_id = parties.id) = 2 THEN 'both'
+                    WHEN EXISTS (SELECT 1 FROM invoices WHERE party_id = parties.id AND kind = 'receivable') THEN 'customer'
+                    ELSE 'vendor' END""")
+    conn.commit()
 
 
 # ---------- validation helpers ----------
@@ -95,12 +134,93 @@ def log(conn, actor, invoice_id, action, detail=None):
                  (actor, invoice_id, action, json.dumps(detail) if detail is not None else None))
 
 
-def party_id(conn, name):
-    name = str(name or "").strip()
-    if not name:
-        raise ValueError("party: required")
-    conn.execute("INSERT OR IGNORE INTO parties(name) VALUES (?)", (name,))
-    return conn.execute("SELECT id FROM parties WHERE name = ?", (name,)).fetchone()[0]
+def norm_name(name):
+    """'Acme B.V.' and 'ACME BV' compare equal."""
+    return re.sub(r"[^0-9a-z]", "", str(name or "").lower())
+
+
+def norm_tax_id(tax_id):
+    """'NL 8521.43.567.B01' -> 'NL852143567B01'."""
+    return re.sub(r"[^0-9A-Z]", "", str(tax_id or "").upper()) or None
+
+
+def same_tax_id(a, b):
+    a, b = norm_tax_id(a), norm_tax_id(b)
+    if not a or not b:
+        return False
+    bare = lambda v: v[2:] if v[:2].isalpha() else v  # with or without the country prefix
+    return a == b or bare(a) == bare(b)
+
+
+def matches_company(company, party):
+    """'tax_id' or 'name' if this invoice party is our own business, else None."""
+    if not party:
+        return None
+    if company["tax_id"] and party.get("tax_id"):
+        return "tax_id" if same_tax_id(company["tax_id"], party["tax_id"]) else None
+    names = [company["legal_name"], *(company["other_names"] or "").splitlines()]
+    name = norm_name(party.get("name"))
+    return "name" if name and name in {norm_name(n) for n in names} else None
+
+
+def detect_side(conn, data):
+    """Payable or receivable, from which side of the invoice our company is on.
+    Returns (kind, counterparty dict, side_check)."""
+    kind = data.get("kind") or None
+    if kind is not None and kind not in KINDS:
+        raise ValueError("kind: must be 'payable' or 'receivable'")
+    seller, buyer = data.get("seller") or {}, data.get("buyer") or {}
+    company = get_company(conn)
+    detected, how = None, "unconfirmed"
+    if company and (seller or buyer):
+        s, b = matches_company(company, seller), matches_company(company, buyer)
+        if s and not b:
+            detected, how = "receivable", s
+        elif b and not s:
+            detected, how = "payable", b
+    if kind and detected and kind != detected:
+        ours = "seller" if detected == "receivable" else "buyer"
+        raise ValueError(f"kind: given as {kind}, but the {ours} is your company, so it is {detected}")
+    kind = kind or detected
+    if not kind:
+        if not company:
+            raise ValueError("kind: no company profile yet, so it cannot be detected. "
+                             "Set one up (books.py company legal_name=...) or pass kind")
+        raise ValueError(f"kind: cannot tell; neither or both of seller and buyer match your company "
+                         f"({company['legal_name']}). Ask the user and pass kind")
+    party = dict(buyer if kind == "receivable" else seller)
+    if not party.get("name") and data.get("party"):
+        party["name"] = data["party"]
+    return kind, party, how
+
+
+def upsert_party(conn, party, kind):
+    """Find a contact by tax ID, then by name; create it if new. Fills only empty fields
+    of an existing contact, so a person's corrections are never overwritten."""
+    name = str(party.get("name") or "").strip()
+    tax_id = norm_tax_id(party.get("tax_id"))
+    role = "vendor" if kind == "payable" else "customer"
+    row = None
+    if tax_id:  # shortcut: exact match on the stored form; prefix-less IDs match by name instead
+        row = conn.execute("SELECT * FROM parties WHERE tax_id = ?", (tax_id,)).fetchone()
+    if not row and name:
+        row = conn.execute("SELECT * FROM parties WHERE name = ?", (name,)).fetchone()
+    if not row:
+        if not name:
+            raise ValueError("party: required")
+        country = clean_field("country", party.get("country"))
+        return conn.execute(
+            "INSERT INTO parties(name, tax_id, address, country, role) VALUES (?,?,?,?,?)",
+            (name, tax_id, str(party.get("address") or "").strip() or None, country, role)).lastrowid
+    fill = {"tax_id": tax_id, "address": str(party.get("address") or "").strip() or None,
+            "country": clean_field("country", party.get("country"))}
+    sets = {k: v for k, v in fill.items() if v and not row[k]}
+    if row["role"] not in (role, "both"):
+        sets["role"] = "both"
+    if sets:
+        conn.execute(f"UPDATE parties SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",
+                     (*sets.values(), row["id"]))
+    return row["id"]
 
 
 # ---------- writes ----------
@@ -116,12 +236,17 @@ def ingest(conn, data, actor="claude"):
         except ValueError as e:
             errors.append(str(e))
 
-    kind = data.get("kind")
-    if kind not in KINDS:
-        errors.append("kind: must be 'payable' or 'receivable'")
-    party = str(data.get("party") or "").strip()
-    if not party:
-        errors.append("party: required")
+    kind, counterparty, side_check = None, {}, None
+    try:
+        kind, counterparty, side_check = detect_side(conn, data)
+    except ValueError as e:
+        errors.append(str(e))
+    party = str(counterparty.get("name") or "").strip()
+    if kind and not party:
+        errors.append(f"{'buyer' if kind == 'receivable' else 'seller'}.name: required")
+    check(lambda: clean_field("country", counterparty.get("country")))
+    seller_bank = (data.get("seller") or {}).get("bank")
+    bank = check(lambda: clean_bank(seller_bank, "seller.bank.")) if seller_bank else None
     number = str(data.get("number") or "").strip()
     if not number:
         errors.append("number: required")
@@ -129,7 +254,7 @@ def ingest(conn, data, actor="claude"):
     if issue_date is None and not any(e.startswith("issue_date") for e in errors):
         errors.append("issue_date: required")
     due_date = check(lambda: to_date(data.get("due_date"), "due_date"))
-    currency = check(lambda: to_currency(data.get("currency")))
+    currency = check(lambda: to_currency(data.get("currency") or (get_company(conn) or {}).get("base_currency")))
     total = check(lambda: to_cents(data.get("total"), "total"))
     if total is None and not any(e.startswith("total") for e in errors):
         errors.append("total: required")
@@ -165,21 +290,29 @@ def ingest(conn, data, actor="claude"):
     notes = str(data.get("notes") or "").strip() or None
 
     with conn:
-        pid = party_id(conn, party)
+        pid = upsert_party(conn, counterparty, kind)
         dup = conn.execute("SELECT id FROM invoices WHERE kind=? AND party_id=? AND number=?",
                            (kind, pid, number)).fetchone()
         if dup:
             raise ValueError(f"duplicate: {kind} {number} from {party} already exists as invoice id {dup[0]}")
         cur = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency,
-                 subtotal_cents, tax_cents, total_cents, source_file, notes)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes))
+                 subtotal_cents, tax_cents, total_cents, source_file, notes, side_check)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check))
         inv_id = cur.lastrowid
         conn.executemany(
             "INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents) VALUES (?,?,?,?,?)",
             [(inv_id, *l) for l in lines])
         log(conn, actor, inv_id, "created", {"source_file": source})
+        if bank:  # the seller's account: the vendor's on a bill, ours on an invoice we sent
+            owner = pid if kind == "payable" else None
+            acct = find_account(conn, owner, bank, include_retired=True)
+            acct_id = acct["id"] if acct else insert_account(conn, owner, bank, "invoice", inv_id)
+            conn.execute("UPDATE invoices SET pay_to_account_id = ? WHERE id = ?", (acct_id, inv_id))
+            if not acct:
+                log(conn, actor, inv_id, "bank account added",
+                    {"bank_account_id": acct_id, "owner": owner or "company", **bank})
     return get_row(conn, inv_id)
 
 
@@ -220,7 +353,7 @@ def update_invoice(conn, inv_id, fields, actor):
         return before
     with conn:
         if "party_id" in cols:
-            cols["party_id"] = party_id(conn, cols["party_id"])
+            cols["party_id"] = upsert_party(conn, {"name": cols["party_id"]}, cols.get("kind", before["kind"]))
         sets = ", ".join(f"{c} = ?" for c in cols)
         try:
             conn.execute(f"UPDATE invoices SET {sets} WHERE id = ?", (*cols.values(), inv_id))
@@ -269,6 +402,229 @@ def delete_payment(conn, payment_id, actor):
     return get_row(conn, p["invoice_id"])
 
 
+# ---------- company profile and contacts ----------
+
+def clean_field(key, value):
+    if key == "tax_id":
+        return norm_tax_id(value)
+    if key == "country":
+        v = str(value or "").strip().upper()
+        if v and (len(v) != 2 or not v.isalpha()):
+            raise ValueError(f"country: use a 2-letter code like NL, NO, IN: {value!r}")
+        return v or None
+    if key in ("currency", "base_currency"):
+        return to_currency(value) if value else None
+    if key == "role":
+        if value not in ROLES:
+            raise ValueError("role: one of customer, vendor, both")
+        return value
+    if key == "payment_terms_days":
+        if value in (None, ""):
+            return None
+        try:
+            days = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"payment_terms_days: a whole number of days: {value!r}")
+        if not 0 <= days <= 365:
+            raise ValueError("payment_terms_days: between 0 and 365")
+        return days
+    if key == "other_names":
+        return "\n".join(n.strip() for n in re.split(r"[\n;]", str(value or "")) if n.strip()) or None
+    v = str(value or "").strip() or None
+    if key in ("name", "legal_name") and not v:
+        raise ValueError(f"{key}: required")
+    return v
+
+
+def clean_fields(fields, allowed):
+    unknown = set(fields) - set(allowed)
+    if unknown:
+        raise ValueError(f"cannot set: {', '.join(sorted(unknown))} (allowed: {', '.join(allowed)})")
+    return {k: clean_field(k, v) for k, v in fields.items()}
+
+
+def get_company(conn):
+    row = conn.execute("SELECT * FROM company WHERE id = 1").fetchone()
+    return dict(row) if row else None
+
+
+def set_company(conn, fields, actor):
+    actor = to_actor(actor)
+    clean = clean_fields(fields, COMPANY_FIELDS)
+    before = get_company(conn) or {}
+    if not before and "legal_name" not in clean:
+        raise ValueError("legal_name: required")
+    if "base_currency" in clean and not clean["base_currency"]:
+        raise ValueError("base_currency: required")
+    diff = {k: [before.get(k), v] for k, v in clean.items() if before.get(k) != v}
+    if diff:
+        with conn:
+            if before:
+                conn.execute(f"UPDATE company SET {', '.join(f'{k} = ?' for k in diff)} WHERE id = 1",
+                             [v[1] for v in diff.values()])
+            else:
+                conn.execute(f"INSERT INTO company(id, {', '.join(clean)}) VALUES (1, {', '.join('?' * len(clean))})",
+                             list(clean.values()))
+            log(conn, actor, None, "company updated", diff)
+    return get_company(conn)
+
+
+def list_contacts(conn):
+    return [dict(r) for r in conn.execute(
+        """SELECT p.*, COUNT(i.id) AS invoices FROM parties p LEFT JOIN invoices i ON i.party_id = p.id
+           GROUP BY p.id ORDER BY p.name COLLATE NOCASE""")]
+
+
+def get_contact(conn, contact_id):
+    row = conn.execute("SELECT * FROM parties WHERE id = ?", (contact_id,)).fetchone()
+    if not row:
+        raise LookupError(f"no contact {contact_id}")
+    return {"contact": dict(row), "invoices": list_invoices(conn, party_id=contact_id),
+            "bank_accounts": list_bank_accounts(conn, contact_id)}
+
+
+def save_contact(conn, contact_id, fields, actor):
+    """Create a contact (contact_id None) or change one. Logged like invoice edits."""
+    actor = to_actor(actor)
+    clean = clean_fields(fields, CONTACT_FIELDS)
+    try:
+        with conn:
+            if contact_id is None:
+                if "name" not in clean:
+                    raise ValueError("name: required")
+                clean.setdefault("role", "vendor")
+                contact_id = conn.execute(
+                    f"INSERT INTO parties({', '.join(clean)}) VALUES ({', '.join('?' * len(clean))})",
+                    list(clean.values())).lastrowid
+                log(conn, actor, None, "contact added", {"contact_id": contact_id, **clean})
+            else:
+                before = get_contact(conn, contact_id)["contact"]
+                diff = {k: [before[k], v] for k, v in clean.items() if before[k] != v}
+                if diff:
+                    conn.execute(f"UPDATE parties SET {', '.join(f'{k} = ?' for k in diff)} WHERE id = ?",
+                                 (*[v[1] for v in diff.values()], contact_id))
+                    log(conn, actor, None, "contact edited", {"contact_id": contact_id, **diff})
+    except sqlite3.IntegrityError:
+        raise ValueError(f"a contact named {clean.get('name')!r} already exists")
+    return get_contact(conn, contact_id)
+
+
+# ---------- bank accounts ----------
+
+def check_iban(value, prefix=""):
+    iban = re.sub(r"[^0-9A-Z]", "", str(value or "").upper())
+    if not iban:
+        return None
+    # shortcut: checks format and the mod-97 checksum, not each country's exact length;
+    # add a per-country length table if wrong-length IBANs ever get through.
+    ok = re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban) and \
+        int("".join(str(int(c, 36)) for c in iban[4:] + iban[:4])) % 97 == 1
+    if not ok:
+        raise ValueError(f"{prefix}iban: not a valid IBAN (format or check digits): {value!r}")
+    return iban
+
+
+def clean_bank(fields, prefix=""):
+    if not isinstance(fields, dict):
+        raise ValueError(f"{prefix.rstrip('.')}: must be an object with iban, bic, ...")
+    unknown = set(fields) - set(BANK_FIELDS)
+    if unknown:
+        raise ValueError(f"{prefix}cannot set: {', '.join(sorted(unknown))} (allowed: {', '.join(BANK_FIELDS)})")
+    out = {}
+    for key, value in fields.items():
+        if key == "iban":
+            out[key] = check_iban(value, prefix)
+        elif key == "bic":
+            bic = re.sub(r"\s", "", str(value or "").upper()) or None
+            if bic and not re.fullmatch(r"[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?", bic):
+                raise ValueError(f"{prefix}bic: not a valid BIC/SWIFT code: {value!r}")
+            out[key] = bic
+        elif key in ("account_number", "bank_code"):
+            out[key] = re.sub(r"[\s.-]", "", str(value or "")).upper() or None
+        elif key == "currency":
+            out[key] = to_currency(value) if value else None
+        else:
+            out[key] = str(value or "").strip() or None
+    if not out.get("iban") and not out.get("account_number"):
+        raise ValueError(f"{prefix}iban or account_number: one is required")
+    return out
+
+
+def find_account(conn, party_id, acct, include_retired=False):
+    """The same account already on file for this owner (party_id None = our company)."""
+    if acct.get("iban"):
+        sql, args = "iban = ?", [acct["iban"]]
+    else:
+        sql, args = "iban IS NULL AND account_number = ? AND bank_code IS ?", [acct["account_number"], acct.get("bank_code")]
+    if not include_retired:
+        sql += " AND status <> 'retired'"
+    row = conn.execute(f"SELECT * FROM bank_accounts WHERE party_id IS ? AND {sql} "
+                       "ORDER BY status = 'retired', id DESC", [party_id, *args]).fetchone()
+    return dict(row) if row else None
+
+
+def insert_account(conn, party_id, acct, source, invoice_id=None):
+    cols = {**acct, "party_id": party_id, "source": source, "source_invoice_id": invoice_id}
+    return conn.execute(f"INSERT INTO bank_accounts({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                        list(cols.values())).lastrowid
+
+
+def get_bank_account(conn, account_id):
+    row = conn.execute("SELECT * FROM bank_accounts WHERE id = ?", (account_id,)).fetchone()
+    if not row:
+        raise LookupError(f"no bank account {account_id}")
+    return dict(row)
+
+
+def list_bank_accounts(conn, party_id=None):
+    """Accounts of one contact, or of our company when party_id is None. Retired ones last."""
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM bank_accounts WHERE party_id IS ? ORDER BY status = 'retired', id", (party_id,))]
+
+
+def add_bank_account(conn, party_id, fields, actor):
+    """A person (or Claude, on the user's word) adds an account. It starts unverified either way."""
+    actor = to_actor(actor)
+    acct = clean_bank(fields)
+    if party_id is not None:
+        get_contact(conn, party_id)
+    existing = find_account(conn, party_id, acct)
+    if existing:
+        raise ValueError(f"already on file as bank account {existing['id']} ({existing['status']})")
+    with conn:
+        acct_id = insert_account(conn, party_id, acct, "person")
+        log(conn, actor, None, "bank account added", {"bank_account_id": acct_id, "owner": party_id or "company", **acct})
+    return get_bank_account(conn, acct_id)
+
+
+def set_bank_status(conn, account_id, status, actor, note=None):
+    """Verify or retire. Verifying needs a person and a note saying how the details were confirmed."""
+    actor = to_actor(actor)
+    acct = get_bank_account(conn, account_id)
+    note = str(note or "").strip() or None
+    if status == "verified":
+        if actor.lower() == "claude":
+            raise ValueError("only a person can verify bank details")
+        if not note:
+            raise ValueError("note: say how you confirmed these details, e.g. "
+                             "'called the vendor on the number in our contract'")
+        if acct["status"] == "retired":
+            raise ValueError("a retired account cannot be verified; add it again if it is back in use")
+    elif status != "retired":
+        raise ValueError("status: verified or retired")
+    if acct["status"] == status:
+        return acct
+    with conn:
+        if status == "verified":
+            conn.execute("""UPDATE bank_accounts SET status = 'verified', verified_by = ?,
+                            verified_at = CURRENT_TIMESTAMP, verify_note = ? WHERE id = ?""", (actor, note, account_id))
+        else:
+            conn.execute("UPDATE bank_accounts SET status = 'retired' WHERE id = ?", (account_id,))
+        log(conn, actor, acct["source_invoice_id"], f"bank account {status}",
+            {"bank_account_id": account_id, "owner": acct["party_id"] or "company", "note": note})
+    return get_bank_account(conn, account_id)
+
+
 # ---------- reads ----------
 
 def get_row(conn, inv_id):
@@ -281,15 +637,18 @@ def get_row(conn, inv_id):
 def get_invoice(conn, inv_id):
     q = lambda sql: [dict(r) for r in conn.execute(sql, (inv_id,))]
     return {
-        "invoice": get_row(conn, inv_id),
+        "invoice": (row := get_row(conn, inv_id)),
+        "pay_to": get_bank_account(conn, row["pay_to_account_id"]) if row["pay_to_account_id"] else None,
         "lines": q("SELECT * FROM line_items WHERE invoice_id = ? ORDER BY id"),
         "payments": q("SELECT * FROM payments WHERE invoice_id = ? ORDER BY paid_on, id"),
         "history": q("SELECT * FROM audit_log WHERE invoice_id = ? ORDER BY id DESC"),
     }
 
 
-def list_invoices(conn, status=None, kind=None, open_only=False):
+def list_invoices(conn, status=None, kind=None, open_only=False, party_id=None):
     where, args = [], []
+    if party_id:
+        where.append("party_id = ?"); args.append(party_id)
     if status:
         where.append("status = ?"); args.append(status)
     if kind:
@@ -321,6 +680,13 @@ def recent_activity(conn, limit=200):
 
 # ---------- CLI ----------
 
+def parse_changes(items):
+    changes = dict(c.split("=", 1) for c in items if "=" in c)
+    if len(changes) != len(items):
+        raise ValueError("changes must look like field=value")
+    return changes
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="claude-books CLI")
     ap.add_argument("--db", help="database file (default $BOOKS_DB or books/books.db)")
@@ -333,10 +699,19 @@ def main(argv=None):
     p.add_argument("--date"); p.add_argument("--method"); p.add_argument("--reference")
     sub.add_parser("summary")
     p = sub.add_parser("query"); p.add_argument("sql")
+    p = sub.add_parser("company"); p.add_argument("changes", nargs="*", help="field=value")
+    sub.add_parser("contacts")
+    p = sub.add_parser("contact"); p.add_argument("id", help="contact id, or new")
+    p.add_argument("changes", nargs="*", help="field=value")
+    p = sub.add_parser("bank"); p.add_argument("action", choices=["list", "add"])
+    p.add_argument("owner", nargs="?", default="company", help="company, or a contact id")
+    p.add_argument("changes", nargs="*", help="field=value")
+    # No verify command on purpose: only a person verifies bank details, in the dashboard.
     # No approve/reject command on purpose: approval is the bookkeeper's job, in the dashboard.
     a = ap.parse_args(argv)
     db = db_path(a.db)
 
+    conn = None
     try:
         if a.cmd == "query":
             conn = connect(db, readonly=True)
@@ -344,7 +719,8 @@ def main(argv=None):
         else:
             conn = connect(db)
             if a.cmd == "init":
-                out = {"database": str(db.resolve()), "invoice_files": str(files_dir(db))}
+                out = {"database": str(db.resolve()), "invoice_files": str(files_dir(db)),
+                       "company": get_company(conn) or "not set up: ask the user for it, then run books.py company"}
             elif a.cmd == "ingest":
                 text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text()
                 data = json.loads(text)
@@ -361,18 +737,39 @@ def main(argv=None):
                         print(json.dumps(out, indent=2, default=str))
                         return 1
             elif a.cmd == "update":
-                changes = dict(c.split("=", 1) for c in a.changes if "=" in c)
-                if len(changes) != len(a.changes):
-                    raise ValueError("changes must look like field=value")
-                update_invoice(conn, a.id, changes, a.actor)
+                update_invoice(conn, a.id, parse_changes(a.changes), a.actor)
                 out = set_status(conn, a.id, "needs_review", a.actor)  # any CLI edit needs a fresh human check
             elif a.cmd == "pay":
                 out = add_payment(conn, a.id, a.amount, a.date, a.method, a.reference, a.actor)
             elif a.cmd == "summary":
                 out = summary(conn)
+            elif a.cmd == "company":
+                out = set_company(conn, parse_changes(a.changes), a.actor) if a.changes else get_company(conn)
+            elif a.cmd == "contacts":
+                out = list_contacts(conn)
+            elif a.cmd == "contact":
+                if a.id == "new":
+                    out = save_contact(conn, None, parse_changes(a.changes), a.actor)
+                elif not a.id.isdigit():
+                    raise ValueError("contact: give an id number or new")
+                elif a.changes:
+                    out = save_contact(conn, int(a.id), parse_changes(a.changes), a.actor)
+                else:
+                    out = get_contact(conn, int(a.id))
+            elif a.cmd == "bank":
+                if a.owner != "company" and not a.owner.isdigit():
+                    raise ValueError("bank: owner is company or a contact id")
+                owner = None if a.owner == "company" else int(a.owner)
+                if a.action == "list":
+                    out = list_bank_accounts(conn, owner)
+                else:
+                    out = add_bank_account(conn, owner, parse_changes(a.changes), a.actor)
     except (ValueError, LookupError, sqlite3.Error, json.JSONDecodeError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    finally:
+        if conn:
+            conn.close()
     print(json.dumps(out, indent=2, default=str))
     return 0
 

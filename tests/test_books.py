@@ -20,7 +20,11 @@ def cli(argv):
         return books.main(argv)
 
 
-SAMPLE = json.loads((ROOT / "examples" / "sample-invoice.json").read_text())
+EXAMPLE = json.loads((ROOT / "examples" / "sample-invoice.json").read_text())
+SAMPLE = {**EXAMPLE, "seller": {k: v for k, v in EXAMPLE["seller"].items() if k != "bank"}}  # bank tested separately
+IBAN_A, IBAN_B = "GB82 WEST 1234 5698 7654 32", "DE89 3704 0044 0532 0130 00"
+COMPANY = {"legal_name": "Tulip Trading B.V.", "other_names": "Tulip Trading;Tulip BV",
+           "tax_id": "NL852143567B01", "country": "NL", "base_currency": "EUR"}
 
 
 class BooksTest(unittest.TestCase):
@@ -28,6 +32,7 @@ class BooksTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Path(self.tmp.name) / "books.db"
         self.conn = books.connect(self.db)
+        books.set_company(self.conn, COMPANY, "Karan")
 
     def tearDown(self):
         self.conn.close()
@@ -51,14 +56,14 @@ class BooksTest(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             books.ingest(self.conn, {"kind": "bill", "total": "$10", "issue_date": "28/11/2026"})
         msg = str(e.exception)
-        for part in ("kind", "party", "number", "issue_date", "total"):
+        for part in ("kind", "number", "issue_date", "total"):
             self.assertIn(part, msg)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0], 0)
 
     def test_duplicate_refused_case_insensitive_party(self):
         books.ingest(self.conn, SAMPLE)
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            books.ingest(self.conn, {**SAMPLE, "party": "ACME SUPPLIES LTD"})
+            books.ingest(self.conn, {**SAMPLE, "seller": {"name": "ACME SUPPLIES LTD"}})
 
     def test_payments_aging_and_audit(self):
         inv = books.ingest(self.conn, {**SAMPLE, "due_date": "2000-01-01", "issue_date": "1999-12-01"})
@@ -91,6 +96,165 @@ class BooksTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli(["--db", str(self.db), "approve", "1"])
 
+    # ----- payable / receivable detection -----
+
+    def test_detects_payable_by_tax_id_despite_formatting(self):
+        row = books.ingest(self.conn, SAMPLE)  # buyer tax ID printed as "NL 8521.43.567.B01"
+        self.assertEqual((row["kind"], row["side_check"], row["party"]), ("payable", "tax_id", "Acme Supplies Ltd"))
+        c = books.get_contact(self.conn, row["party_id"])["contact"]
+        self.assertEqual((c["role"], c["tax_id"], c["country"]), ("vendor", "GB123456789", "GB"))
+
+    def test_detects_receivable_by_other_name(self):
+        row = books.ingest(self.conn, {**SAMPLE, "seller": {"name": "Tulip BV"}, "buyer": {"name": "Fjord Data AS"}})
+        self.assertEqual((row["kind"], row["side_check"], row["party"]), ("receivable", "name", "Fjord Data AS"))
+
+    def test_different_tax_id_beats_same_name(self):
+        co = books.get_company(self.conn)
+        self.assertIsNone(books.matches_company(co, {"name": "Tulip Trading B.V.", "tax_id": "BE0123456789"}))
+        self.assertEqual(books.matches_company(co, {"name": "x", "tax_id": "852143567B01"}), "tax_id")
+
+    def test_cannot_tell_asks_unless_kind_given(self):
+        data = {**SAMPLE, "buyer": {"name": "Someone Else"}}
+        with self.assertRaisesRegex(ValueError, "cannot tell"):
+            books.ingest(self.conn, data)
+        row = books.ingest(self.conn, {**data, "kind": "payable"})
+        self.assertIn("not confirmed", row["flags"])
+        row = books.set_status(self.conn, row["id"], "approved", "Priya")
+        self.assertEqual(row["flags"], "")  # a person approving it is the confirmation
+
+    def test_kind_contradicting_invoice_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "so it is payable"):
+            books.ingest(self.conn, {**SAMPLE, "kind": "receivable"})
+
+    def test_no_company_profile(self):
+        self.conn.execute("DELETE FROM company"); self.conn.commit()
+        with self.assertRaisesRegex(ValueError, "company profile"):
+            books.ingest(self.conn, SAMPLE)
+        row = books.ingest(self.conn, {**SAMPLE, "kind": "payable"})
+        self.assertEqual(row["side_check"], "unconfirmed")
+        self.assertEqual(row["party"], "Acme Supplies Ltd")
+
+    def test_missing_currency_uses_company_currency(self):
+        data = {k: v for k, v in SAMPLE.items() if k != "currency"}
+        self.assertEqual(books.ingest(self.conn, data)["currency"], "EUR")
+
+    # ----- company and contacts -----
+
+    def test_company_validation_and_log(self):
+        with self.assertRaisesRegex(ValueError, "country"):
+            books.set_company(self.conn, {"country": "Netherlands"}, "Karan")
+        with self.assertRaisesRegex(ValueError, "cannot set"):
+            books.set_company(self.conn, {"iban": "x"}, "Karan")
+        co = books.set_company(self.conn, {"country": "no"}, "Karan")
+        self.assertEqual(co["country"], "NO")
+        last = self.conn.execute("SELECT * FROM audit_log ORDER BY id DESC").fetchone()
+        self.assertEqual(json.loads(last["detail"]), {"country": ["NL", "NO"]})
+
+    def test_contact_reused_and_person_edits_kept(self):
+        first = books.ingest(self.conn, SAMPLE)
+        books.save_contact(self.conn, first["party_id"], {"address": "Entered by Priya"}, "Priya")
+        # same vendor, different spelling, matched by tax ID; also a receivable to them
+        again = books.ingest(self.conn, {**SAMPLE, "number": "INV-2", "seller": {"name": "Acme Supplies", "tax_id": "GB 123 456 789", "address": "Other"}})
+        self.assertEqual(again["party_id"], first["party_id"])
+        sale = books.ingest(self.conn, {**SAMPLE, "number": "S-1", "seller": SAMPLE["buyer"], "buyer": SAMPLE["seller"]})
+        self.assertEqual(sale["kind"], "receivable")
+        c = books.get_contact(self.conn, first["party_id"])
+        self.assertEqual((c["contact"]["address"], c["contact"]["role"], len(c["invoices"])), ("Entered by Priya", "both", 3))
+
+    def test_contact_create_edit_and_duplicate(self):
+        c = books.save_contact(self.conn, None, {"name": "Fjord Data AS", "role": "customer", "tax_id": "NO 923 609 016 MVA",
+                                                 "payment_terms_days": "30", "country": "no"}, "Priya")["contact"]
+        self.assertEqual((c["tax_id"], c["payment_terms_days"], c["country"]), ("NO923609016MVA", 30, "NO"))
+        books.save_contact(self.conn, c["id"], {"email": "ap@fjord.example"}, "Priya")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            books.save_contact(self.conn, None, {"name": "FJORD DATA AS"}, "Priya")
+        with self.assertRaisesRegex(ValueError, "role"):
+            books.save_contact(self.conn, c["id"], {"role": "supplier"}, "Priya")
+        actions = [r[0] for r in self.conn.execute("SELECT action FROM audit_log WHERE action LIKE 'contact%' ORDER BY id")]
+        self.assertEqual(actions, ["contact added", "contact edited"])
+
+    def test_cli_company_and_contacts(self):
+        self.assertEqual(cli(["--db", str(self.db), "company", "email=books@tulip.example"]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "contact", "new", "name=Fjord Data AS", "role=vendor"]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "contact", "abc"]), 1)
+        self.assertEqual(books.list_contacts(self.conn)[0]["name"], "Fjord Data AS")
+
+    # ----- bank accounts -----
+
+    def bill(self, number, iban):
+        seller = {**SAMPLE["seller"], "bank": {"iban": iban, "bic": "WESTGB2L"}}
+        return books.ingest(self.conn, {**SAMPLE, "number": number, "seller": seller})
+
+    def test_example_file_has_unverified_bank(self):
+        row = books.ingest(self.conn, EXAMPLE)
+        self.assertEqual((row["pay_to_status"], row["flags"]), ("unverified", "bank account not verified yet"))
+        acct = books.get_invoice(self.conn, row["id"])["pay_to"]
+        self.assertEqual((acct["iban"], acct["party_id"], acct["source"]), ("GB82WEST12345698765432", row["party_id"], "invoice"))
+
+    def test_iban_and_bic_checks(self):
+        for good in ("NL91ABNA0417164300", "de89 3704 0044 0532 0130 00", "NO93 8601 1117 947"):
+            self.assertTrue(books.check_iban(good))
+        for bad in ("NL91ABNA0417164301", "NL91", "1234567890123456"):
+            with self.assertRaisesRegex(ValueError, "iban"):
+                books.check_iban(bad)
+        self.assertEqual(books.clean_bank({"iban": IBAN_A, "bic": "westgb2lxxx"})["bic"], "WESTGB2LXXX")
+        with self.assertRaisesRegex(ValueError, "bic"):
+            books.clean_bank({"iban": IBAN_A, "bic": "WEST"})
+        with self.assertRaisesRegex(ValueError, "one is required"):
+            books.clean_bank({"bank_name": "DNB"})
+
+    def test_invalid_iban_refuses_invoice(self):
+        with self.assertRaisesRegex(ValueError, "seller.bank.iban"):
+            self.bill("X", "GB82 WEST 1234 5698 7654 33")
+
+    def test_verified_then_changed_then_retired(self):
+        first = self.bill("1", IBAN_A)
+        books.set_bank_status(self.conn, first["pay_to_account_id"], "verified", "Priya", "called them on contract number")
+        self.assertEqual(books.get_row(self.conn, first["id"])["flags"], "")
+        same = self.bill("2", IBAN_A)
+        self.assertEqual((same["pay_to_account_id"], same["flags"]), (first["pay_to_account_id"], ""))
+        changed = self.bill("3", IBAN_B)
+        self.assertIn("BANK DETAILS CHANGED", changed["flags"])
+        books.set_bank_status(self.conn, changed["pay_to_account_id"], "retired", "Priya")
+        self.assertEqual(books.get_row(self.conn, changed["id"])["flags"], "asks for payment to a retired bank account")
+        self.assertEqual(len(books.list_bank_accounts(self.conn, first["party_id"])), 2)
+
+    def test_only_a_person_with_a_note_verifies(self):
+        acct = self.bill("1", IBAN_A)["pay_to_account_id"]
+        with self.assertRaisesRegex(ValueError, "only a person"):
+            books.set_bank_status(self.conn, acct, "verified", "Claude", "looks fine")
+        with self.assertRaisesRegex(ValueError, "note"):
+            books.set_bank_status(self.conn, acct, "verified", "Priya", " ")
+        books.set_bank_status(self.conn, acct, "retired", "Priya")
+        with self.assertRaisesRegex(ValueError, "retired"):
+            books.set_bank_status(self.conn, acct, "verified", "Priya", "called")
+
+    def test_our_invoices_checked_against_company_accounts(self):
+        ours = books.add_bank_account(self.conn, None, {"iban": "NL91 ABNA 0417 1643 00"}, "Karan")
+        books.set_bank_status(self.conn, ours["id"], "verified", "Karan", "our bank statement")
+        sale = {**SAMPLE, "seller": {**SAMPLE["buyer"], "bank": {"iban": "NL91ABNA0417164300"}}, "buyer": SAMPLE["seller"]}
+        row = books.ingest(self.conn, sale)
+        self.assertEqual((row["kind"], row["pay_to_account_id"], row["flags"]), ("receivable", ours["id"], ""))
+        tampered = {**sale, "number": "S-2", "seller": {**sale["seller"], "bank": {"iban": IBAN_B}}}
+        self.assertIn("BANK DETAILS CHANGED", books.ingest(self.conn, tampered)["flags"])
+
+    def test_add_account_duplicates_and_readding_retired(self):
+        acct = books.add_bank_account(self.conn, None, {"iban": IBAN_A}, "Karan")
+        with self.assertRaisesRegex(ValueError, "already on file"):
+            books.add_bank_account(self.conn, None, {"iban": IBAN_A.lower()}, "Karan")
+        books.set_bank_status(self.conn, acct["id"], "retired", "Karan")
+        again = books.add_bank_account(self.conn, None, {"iban": IBAN_A}, "Karan")
+        self.assertEqual(again["status"], "unverified")
+        with self.assertRaises(LookupError):
+            books.add_bank_account(self.conn, 999, {"iban": IBAN_B}, "Karan")
+
+    def test_cli_bank_has_no_verify(self):
+        self.assertEqual(cli(["--db", str(self.db), "bank", "add", "company", f"iban={IBAN_A}"]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "bank", "list", "company"]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "bank", "add", "acme", f"iban={IBAN_B}"]), 1)
+        with self.assertRaises(SystemExit):
+            cli(["--db", str(self.db), "bank", "verify", "1"])
+
     def test_cli_update_sends_back_to_review(self):
         inv = books.ingest(self.conn, SAMPLE)
         books.set_status(self.conn, inv["id"], "approved", "Priya")
@@ -98,12 +262,34 @@ class BooksTest(unittest.TestCase):
         self.assertEqual(books.get_row(self.conn, inv["id"])["status"], "needs_review")
 
 
+class MigrationTest(unittest.TestCase):
+    def test_old_database_gains_new_columns_and_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "books.db"
+            old = sqlite3.connect(db)
+            old.executescript("""
+              CREATE TABLE parties (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, email TEXT, tax_id TEXT);
+              CREATE TABLE invoices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, party_id INTEGER NOT NULL, number TEXT NOT NULL,
+                issue_date TEXT NOT NULL, due_date TEXT, currency TEXT NOT NULL DEFAULT 'USD', subtotal_cents INTEGER NOT NULL,
+                tax_cents INTEGER NOT NULL DEFAULT 0, total_cents INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'needs_review',
+                source_file TEXT, notes TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+              INSERT INTO parties(name) VALUES ('Vendor'), ('Customer'), ('Both');
+              INSERT INTO invoices(kind, party_id, number, issue_date, subtotal_cents, total_cents) VALUES
+                ('payable', 1, 'a', '2026-01-01', 1, 1), ('receivable', 2, 'b', '2026-01-01', 1, 1),
+                ('payable', 3, 'c', '2026-01-01', 1, 1), ('receivable', 3, 'd', '2026-01-01', 1, 1);""")
+            old.close()
+            with contextlib.closing(books.connect(db)) as conn:
+                self.assertEqual([c["role"] for c in books.list_contacts(conn)], ["both", "customer", "vendor"])
+                self.assertEqual(len(books.list_invoices(conn)), 4)  # views rebuilt over migrated tables
+
+
 class DashboardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.db = Path(cls.tmp.name) / "books.db"
-        with books.connect(cls.db) as c:
+        with contextlib.closing(books.connect(cls.db)) as c:
+            books.set_company(c, COMPANY, "Karan")
             cls.inv = books.ingest(c, SAMPLE)
         (books.files_dir(cls.db) / "a.txt").write_text("original")
         cls.server = dashboard.make_server(cls.db, 0)
@@ -123,7 +309,8 @@ class DashboardTest(unittest.TestCase):
             with urllib.request.urlopen(r) as resp:
                 return resp.status, resp.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            with e:
+                return e.code, e.read()
 
     def test_page_and_api(self):
         self.assertEqual(self.req("/")[0], 200)
@@ -137,6 +324,27 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(self.req(path, {"status": "approved", "actor": "Priya"}, "text/plain")[0], 415)
         code, body = self.req(path, {"status": "approved", "actor": "Priya"})
         self.assertEqual((code, json.loads(body)["invoice"]["status"]), (200, "approved"))
+
+    def test_company_and_contacts_api(self):
+        code, body = self.req("/api/company")
+        self.assertEqual(json.loads(body)["legal_name"], "Tulip Trading B.V.")
+        code, body = self.req("/api/contacts", {"fields": {"name": "Fjord Data AS", "role": "customer"}, "actor": "Priya"})
+        self.assertEqual(code, 200)
+        cid = json.loads(body)["contact"]["id"]
+        code, body = self.req(f"/api/contacts/{cid}", {"fields": {"country": "Norway"}, "actor": "Priya"})
+        self.assertEqual(code, 400)
+        self.assertEqual(len(json.loads(self.req("/api/contacts")[1])), 2)
+
+    def test_bank_api(self):
+        code, body = self.req("/api/bank-accounts", {"party_id": None, "fields": {"iban": IBAN_B}, "actor": "Priya"})
+        self.assertEqual(code, 200)
+        acct = json.loads(body)["id"]
+        path = f"/api/bank-accounts/{acct}/status"
+        self.assertEqual(self.req(path, {"status": "verified", "note": "x", "actor": "claude"})[0], 400)
+        self.assertEqual(self.req(path, {"status": "verified", "actor": "Priya"})[0], 400)
+        code, body = self.req(path, {"status": "verified", "note": "bank letter", "actor": "Priya"})
+        self.assertEqual((code, json.loads(body)["status"]), (200, "verified"))
+        self.assertEqual(len(json.loads(self.req("/api/bank-accounts")[1])), 1)
 
     def test_files_cannot_escape_folder(self):
         self.assertEqual(self.req("/files/a.txt"), (200, b"original"))

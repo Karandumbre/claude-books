@@ -21,7 +21,9 @@
   .who { margin-left: auto; display: flex; gap: 6px; align-items: center; color: var(--mut); }
   main { display: grid; grid-template-columns: minmax(0, 1fr); }
   main.open { grid-template-columns: minmax(0, 1fr) minmax(360px, 460px); }
-  #view { padding: 16px 20px; min-width: 0; }
+  #view-wrap { padding: 16px 20px; min-width: 0; }
+  .setup { background: var(--warn-bg); color: var(--warn); padding: 10px 12px; border-radius: 6px; margin-bottom: 12px; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 16px; max-width: 640px; }
   .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; color: var(--mut); }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
@@ -52,6 +54,10 @@
   .btn.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
   .btn.danger { color: var(--warn); }
   .btn:focus-visible, nav button:focus-visible, .link:focus-visible, input:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+  .bank { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; }
+  .bank.retired { opacity: .6; }
+  .bank .num-id { font-family: ui-monospace, Menlo, monospace; letter-spacing: .02em; }
+  .bank-alert { border-color: var(--warn); background: var(--warn-bg); }
   .history { font-size: 12px; color: var(--mut); list-style: none; padding: 0; margin: 0; }
   .history li { padding: 5px 0; border-bottom: 1px solid var(--line); }
   .history code { font-size: 11px; word-break: break-word; white-space: normal; }
@@ -69,12 +75,18 @@
     <button role="tab" data-tab="receivable">Receivables</button>
     <button role="tab" data-tab="all">All invoices</button>
     <button role="tab" data-tab="reports">Reports</button>
+    <button role="tab" data-tab="contacts">Contacts</button>
     <button role="tab" data-tab="activity">Activity</button>
+    <button role="tab" data-tab="settings">Settings</button>
   </nav>
   <label class="who">Your name <input id="actor" autocomplete="name" placeholder="for the change log" size="14"></label>
 </header>
 <main id="main">
-  <section id="view" aria-live="polite"></section>
+  <section id="view-wrap">
+    <div class="setup" id="setup" hidden>Set up your company in <button class="link" data-goto="settings">Settings</button>
+      so Claude can tell bills you owe from invoices you sent.</div>
+    <div id="view" aria-live="polite"></div>
+  </section>
   <aside id="detail" hidden></aside>
 </main>
 <div id="toast" role="status"></div>
@@ -110,9 +122,9 @@ async function api(path, body) {
   return j;
 }
 
-async function write(path, body, okMsg) {
+async function write(path, body, okMsg, show = renderDetail) {
   if (!actorEl.value.trim()) { actorEl.focus(); return toast("Enter your name first, so the change log shows who did it.", true); }
-  try { const d = await api(path, body); toast(okMsg); renderDetail(d); render(); }
+  try { const d = await api(path, body); toast(okMsg); show(d); render(); }
   catch (e) { toast(e.message, true); }
 }
 
@@ -169,6 +181,38 @@ const tabs = {
       <h2>Invoiced by month</h2>${monthTable(s.monthly_billed, "billed_cents", "Total")}
       <p class="bar">Only approved invoices count in reports.</p>`;
   },
+  async contacts() {
+    const rows = await api("/api/contacts");
+    return `<div class="bar">Customers and vendors. Claude adds them from invoices; you can add or correct them here.
+      <button class="btn" id="new-contact" style="margin-left:auto">Add contact</button></div>` +
+      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Tax ID</th><th>Country</th>
+        <th class="num">Payment terms</th><th class="num">Invoices</th></tr></thead><tbody>
+        ${rows.map(c => `<tr class="click${c.id === state.contact ? " sel" : ""}" data-contact="${c.id}">
+          <td><button class="link" data-contact="${c.id}">${esc(c.name)}</button></td><td>${esc(c.role)}</td>
+          <td>${esc(c.tax_id)}</td><td>${esc(c.country)}</td>
+          <td class="num">${c.payment_terms_days != null ? c.payment_terms_days + " days" : ""}</td>
+          <td class="num">${c.invoices}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">No contacts yet.</div>`);
+  },
+  async settings() {
+    const c = (await api("/api/company")) || {};
+    const accounts = c.legal_name ? await api("/api/bank-accounts") : [];
+    const f = (name, label, type = "text", cls = "") =>
+      `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
+    return `<div class="panel"><h2>Your company</h2>
+      <p class="bar">Claude compares each invoice's seller and buyer with these details to decide whether it is a bill you owe
+        (payable) or an invoice you sent (receivable). The tax ID is the most reliable match.</p>
+      <form class="grid" id="company">
+        ${f("legal_name", "Legal name", "text", "wide")}
+        <label class="wide">Other names on invoices (one per line)<textarea name="other_names">${esc(c.other_names)}</textarea></label>
+        ${f("tax_id", "VAT number / tax ID")}${f("registration_no", "Company registration number")}
+        <label class="wide">Address<textarea name="address">${esc(c.address)}</textarea></label>
+        ${f("country", "Country (2 letters, e.g. NL)")}${f("base_currency", "Main currency (e.g. EUR)")}
+        ${f("email", "Email", "email", "wide")}
+        <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
+      </form>
+      ${c.legal_name ? bankSection(accounts, null) : ""}</div>`;
+  },
   async activity() {
     const rows = await api("/api/activity");
     if (!rows.length) return `<div class="empty">No activity yet.</div>`;
@@ -189,6 +233,7 @@ async function render() {
   document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === state.tab));
   try {
     $("#view").innerHTML = await tabs[state.tab]();
+    $("#setup").hidden = state.tab === "settings" || !!(await api("/api/company"));
     const review = await api("/api/invoices?status=needs_review");
     const c = $("#review-count"); c.textContent = review.length; c.hidden = !review.length;
   } catch (e) { $("#view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -203,7 +248,7 @@ async function openInvoice(id) {
 
 function renderDetail(d) {
   const i = d.invoice, aside = $("#detail");
-  aside.hidden = false; $("#main").classList.add("open");
+  state.contact = null; showPanel();
   const field = (name, label, value, type = "text", cls = "") =>
     `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
   aside.innerHTML = `
@@ -214,6 +259,11 @@ function renderDetail(d) {
     </div>
     ${i.source_file ? `<p><a href="/files/${encodeURIComponent(i.source_file)}" target="_blank" rel="noopener">Open original file (${esc(i.source_file)})</a></p>` : `<p class="bar">No original file attached.</p>`}
     ${i.flags ? `<div class="flags">⚠ ${esc(i.flags)}</div>` : ""}
+    ${d.pay_to ? `<h2 style="margin-top:4px">${i.kind === "payable" ? "Pay to" : "Your account on this invoice"}</h2>
+      ${bankCard(d.pay_to, false)}
+      ${d.pay_to.status !== "verified" ? `<p class="bar" style="display:block">Verify it from
+        ${i.kind === "payable" ? `the <button class="link" data-contact="${i.party_id}">${esc(i.party)}</button> contact`
+          : `<button class="link" data-goto="settings">Settings</button>`}.</p>` : ""}` : ""}
     <form class="grid" id="edit">
       <label>Type<select name="kind">
         <option value="payable"${i.kind === "payable" ? " selected" : ""}>Payable (bill)</option>
@@ -258,7 +308,7 @@ function renderDetail(d) {
     <ul class="history">${d.history.map(h => `<li>${esc(h.at)} · <strong>${esc(h.actor)}</strong> ${esc(h.action)}
       ${h.detail ? `<br><code>${esc(h.detail)}</code>` : ""}</li>`).join("")}</ul>`;
 
-  $("#close").onclick = () => { state.id = null; aside.hidden = true; $("#main").classList.remove("open"); render(); };
+  $("#close").onclick = closePanel;
   $("#edit").onsubmit = e => {
     e.preventDefault();
     write(`/api/invoices/${i.id}`, { fields: Object.fromEntries(new FormData(e.target)) }, "Saved");
@@ -275,15 +325,138 @@ function renderDetail(d) {
   });
 }
 
+// ---------- bank accounts ----------
+
+const groupIban = v => esc(v).replace(/(.{4})(?=.)/g, "$1 ");
+
+function bankCard(b, actions = true) {
+  const pill = b.status === "verified" ? "approved" : b.status === "retired" ? "rejected" : "needs_review";
+  return `<div class="bank ${b.status}">
+    <div style="display:flex;justify-content:space-between;gap:8px">
+      <span class="num-id">${b.iban ? groupIban(b.iban) : esc(b.account_number) + (b.bank_code ? " · " + esc(b.bank_code) : "")}</span>
+      <span class="pill ${pill}">${esc(b.status)}</span></div>
+    <div class="bar" style="margin:2px 0 0">${[b.account_holder, b.bank_name, b.bic, b.currency].filter(Boolean).map(esc).join(" · ")}
+      ${b.source === "invoice" ? " · read from an invoice" : ""}</div>
+    ${b.status === "verified" ? `<div class="bar" style="margin:2px 0 0">Verified by ${esc(b.verified_by)} on ${esc(b.verified_at)}: ${esc(b.verify_note)}</div>` : ""}
+    ${actions && b.status === "unverified" ? `<details style="margin-top:6px"><summary class="btn primary" style="display:inline-block">Verify…</summary>
+      <form class="bank-verify" data-id="${b.id}" style="margin-top:6px">
+        <label>How did you confirm these details? Use contact details you already had, not ones on the invoice.
+          <input name="note" required placeholder="e.g. called vendor on the number in our contract"></label>
+        <div class="actions"><button class="btn primary" type="submit">Mark verified</button></div>
+      </form></details>` : ""}
+    ${actions && b.status !== "retired" ? `<div class="actions" style="margin-top:6px">
+      <button class="btn danger" data-bank-retire="${b.id}">Retire</button></div>` : ""}
+  </div>`;
+}
+
+function bankSection(accounts, partyId) {
+  return `<h2>Bank accounts</h2>
+    <p class="bar" style="display:block">Check new or changed details with the ${partyId ? "contact" : "bank"} using a phone number
+      or email you already had, never one from the invoice, before marking them verified.</p>
+    ${accounts.length ? accounts.map(b => bankCard(b)).join("") : `<p class="bar">None on file.</p>`}
+    <details><summary class="link" style="text-decoration:none;cursor:pointer;margin:6px 0">Add a bank account</summary>
+      <form class="grid bank-add" data-party="${partyId ?? ""}" style="margin-top:8px">
+        <label class="wide">IBAN<input name="iban" autocomplete="off"></label>
+        <label>Account number (if no IBAN)<input name="account_number" autocomplete="off"></label>
+        <label>Sort code / routing / IFSC<input name="bank_code" autocomplete="off"></label>
+        <label>BIC / SWIFT<input name="bic" autocomplete="off"></label>
+        <label>Currency<input name="currency"></label>
+        <label>Bank name<input name="bank_name"></label>
+        <label>Account holder<input name="account_holder"></label>
+        <div class="actions wide"><button class="btn" type="submit">Add (starts unverified)</button></div>
+      </form></details>`;
+}
+
+async function refreshOpen() {
+  if (state.contact) return openContact(state.contact);
+  if (state.id) return openInvoice(state.id);
+  render();
+}
+
+document.addEventListener("click", e => {
+  const r = e.target.closest("[data-bank-retire]");
+  if (r && confirm("Retire this bank account? Invoices asking for payment to it will be flagged."))
+    write(`/api/bank-accounts/${r.dataset.bankRetire}/status`, { status: "retired" }, "Bank account retired", refreshOpen);
+});
+document.addEventListener("submit", e => {
+  if (e.target.classList.contains("bank-verify")) {
+    e.preventDefault();
+    return write(`/api/bank-accounts/${e.target.dataset.id}/status`,
+      { status: "verified", note: e.target.note.value }, "Bank account verified", refreshOpen);
+  }
+  if (!e.target.classList.contains("bank-add")) return;
+  e.preventDefault();
+  const fields = Object.fromEntries([...new FormData(e.target)].filter(([, v]) => v.trim()));
+  write("/api/bank-accounts", { party_id: e.target.dataset.party || null, fields }, "Bank account added", refreshOpen);
+});
+
+// ---------- contact panel ----------
+
+function showPanel() { $("#detail").hidden = false; $("#main").classList.add("open"); }
+function closePanel() { state.id = state.contact = null; $("#detail").hidden = true; $("#main").classList.remove("open"); render(); }
+
+async function openContact(id) {
+  state.contact = id; state.id = null;
+  try { renderContact(id ? await api(`/api/contacts/${id}`) : { contact: { role: "vendor" }, invoices: [] }); render(); }
+  catch (e) { toast(e.message, true); }
+}
+
+function renderContact(d) {
+  const c = d.contact, aside = $("#detail");
+  state.contact = c.id || null; showPanel();
+  const f = (name, label, type = "text", cls = "") =>
+    `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
+  aside.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+      <strong>${c.id ? esc(c.name) : "New contact"}</strong>
+      <button class="btn" id="close" aria-label="Close details">✕</button></div>
+    <form class="grid" id="contact" style="margin-top:12px">
+      ${f("name", "Name", "text", "wide")}
+      <label>Role<select name="role">${["customer", "vendor", "both"].map(r =>
+        `<option${c.role === r ? " selected" : ""}>${r}</option>`).join("")}</select></label>
+      ${f("tax_id", "VAT number / tax ID")}
+      ${f("country", "Country (2 letters)")}${f("currency", "Currency")}
+      ${f("payment_terms_days", "Payment terms (days)", "number")}${f("email", "Email", "email")}
+      <label class="wide">Address<textarea name="address">${esc(c.address)}</textarea></label>
+      <label class="wide">Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
+      <div class="actions wide"><button class="btn primary" type="submit">${c.id ? "Save changes" : "Add contact"}</button></div>
+    </form>
+    ${c.id ? bankSection(d.bank_accounts, c.id) + `<h2>Invoices</h2>${invoiceTable(d.invoices)}` : ""}`;
+  $("#close").onclick = closePanel;
+  $("#contact").onsubmit = e => {
+    e.preventDefault();
+    write(c.id ? `/api/contacts/${c.id}` : "/api/contacts", { fields: Object.fromEntries(new FormData(e.target)) },
+      c.id ? "Saved" : "Contact added", renderContact);
+  };
+}
+
 // ---------- events ----------
 
 document.querySelector("nav").addEventListener("click", e => {
   const b = e.target.closest("button[data-tab]");
   if (b) { state.tab = localStorage.tab = b.dataset.tab; render(); }
 });
-$("#view").addEventListener("click", e => {
+$("#view-wrap").addEventListener("click", e => {
+  const go = e.target.closest("[data-goto]");
+  if (go) { state.tab = localStorage.tab = go.dataset.goto; return render(); }
+  if (e.target.id === "new-contact") return openContact(null);
+  const contact = e.target.closest("[data-contact]");
+  if (contact) return openContact(Number(contact.dataset.contact));
   const row = e.target.closest("[data-id]");
   if (row) openInvoice(Number(row.dataset.id));
+});
+$("#detail").addEventListener("click", e => {  // links inside the side panel
+  const go = e.target.closest("[data-goto]");
+  if (go) { state.tab = localStorage.tab = go.dataset.goto; return render(); }
+  const contact = e.target.closest("[data-contact]");
+  if (contact) return openContact(Number(contact.dataset.contact));
+  const row = e.target.closest("tr[data-id], button.link[data-id]");
+  if (row) openInvoice(Number(row.dataset.id));
+});
+$("#view").addEventListener("submit", e => {
+  if (e.target.id !== "company") return;
+  e.preventDefault();
+  write("/api/company", { fields: Object.fromEntries(new FormData(e.target)) }, "Company saved", () => {});
 });
 $("#view").addEventListener("change", e => {
   if (e.target.id === "open-only") { state.openOnly = e.target.checked; render(); }

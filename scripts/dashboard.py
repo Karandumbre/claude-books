@@ -70,6 +70,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.summary(conn))
             if path == "/api/activity":
                 return self.send(200, books.recent_activity(conn))
+            if path == "/api/company":
+                return self.send(200, books.get_company(conn))
+            if path == "/api/contacts":
+                return self.send(200, books.list_contacts(conn))
+            if m := re.fullmatch(r"/api/contacts/(\d+)", path):
+                return self.send(200, books.get_contact(conn, int(m[1])))
+            if path == "/api/bank-accounts":  # ?party=ID for a contact, none for our company
+                party = q.get("party")
+                return self.send(200, books.list_bank_accounts(conn, int(party) if party and party.isdigit() else None))
             if path.startswith("/files/"):
                 return self.send_file(unquote(path[len("/files/"):]))
             self.send(404, {"error": "not found"})
@@ -108,6 +117,17 @@ class Handler(BaseHTTPRequestHandler):
                 books.add_payment(conn, int(m[1]), body.get("amount"), body.get("paid_on"),
                                   body.get("method"), body.get("reference"), actor)
                 return self.send(200, books.get_invoice(conn, int(m[1])))
+            if path == "/api/company":
+                return self.send(200, books.set_company(conn, body.get("fields") or {}, actor))
+            if path == "/api/contacts":
+                return self.send(200, books.save_contact(conn, None, body.get("fields") or {}, actor))
+            if m := re.fullmatch(r"/api/contacts/(\d+)", path):
+                return self.send(200, books.save_contact(conn, int(m[1]), body.get("fields") or {}, actor))
+            if path == "/api/bank-accounts":
+                party = body.get("party_id")
+                return self.send(200, books.add_bank_account(conn, int(party) if party else None, body.get("fields") or {}, actor))
+            if m := re.fullmatch(r"/api/bank-accounts/(\d+)/status", path):
+                return self.send(200, books.set_bank_status(conn, int(m[1]), body.get("status"), actor, body.get("note")))
             if m := re.fullmatch(r"/api/payments/(\d+)/delete", path):
                 row = books.delete_payment(conn, int(m[1]), actor)
                 return self.send(200, books.get_invoice(conn, row["id"]))
