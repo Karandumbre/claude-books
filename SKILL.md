@@ -39,9 +39,11 @@ and check every invoice against what you saved, so all invoices are judged the s
 1. Ask about the tax situation in plain words and save it as `tax_regime`. For example: registered for VAT/GST or not;
    which scheme (India: regular or composition; small-business exemptions such as NL's KOR); goods or services;
    selling to businesses, consumers or both; buying or selling abroad.
-2. Research the current rules for that country and situation. Use web search when you have it, preferring the
-   tax authority's own pages, and put the links in `sources`. Without web access, use what you know, write
-   "not verified online" in `notes`, and tell the user.
+2. Research the current rules for that country and situation online. Tax rates and invoice rules change often
+   (India rebuilt its GST rates in 2025), so what you remember may be out of date. If you have a web search or fetch
+   tool, you must use it before saving: confirm the rates, the invoice requirements and any e-invoicing rules on the
+   tax authority's own pages, and put the links you actually read in `sources`. Only if you have no web tool at all,
+   or it fails, use what you know, write "not verified online" in `notes`, and tell the user.
 3. Save them: `books.py rules NL rules.json`. Required keys: `tax_name`, `rates`, `invoice_must_show`. Add whatever
    else applies, for example:
 
