@@ -1,0 +1,245 @@
+"""Country scenarios for India, the Netherlands and Norway.
+
+These test that the code handles each country's tax IDs, rates, rounding, bank details and checks.
+They use hand-written sample rules. Whether Claude works out the right rules is tested by
+tests/country_eval.py, which needs Claude to run.
+"""
+import contextlib
+import datetime
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
+import books  # noqa: E402
+import country_eval  # noqa: E402
+
+FIX = json.loads((ROOT / "tests" / "country_cases.json").read_text())
+
+
+class CountryTest(unittest.TestCase):
+    country = None
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = books.connect(Path(self.tmp.name) / "books.db")
+        self.company = books.set_company(self.conn, FIX["companies"][self.country], "Karan")
+        books.set_rules(self.conn, self.country, FIX["rules"][self.country], "claude")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def us(self, **extra):
+        c = self.company
+        return {"name": c["legal_name"], "tax_id": c["tax_id"], "country": c["country"], **extra}
+
+    def bill(self, seller, number, subtotal, tax, **extra):
+        total = f"{float(subtotal) + float(tax):.2f}"
+        return books.ingest(self.conn, {"seller": seller, "buyer": self.us(), "number": number, "issue_date": "2026-11-20",
+                                        "subtotal": subtotal, "tax": tax, "total": total, **extra})
+
+    def draft(self, customer, lines, **extra):
+        return books.create_draft(self.conn, {"customer": customer, "lines": lines, **extra})
+
+    def rates(self):
+        return [r["rate"] for r in books.get_rules(self.conn, self.country)["rules"]["rates"]]
+
+
+class IndiaTest(CountryTest):
+    country = "IN"
+    KARNATAKA = {"name": "Bharat Steel Industries Pvt Ltd", "tax_id": "29AACCB5678L1Z2", "country": "IN"}
+    PATIL = {"name": "Patil Hardware Pvt Ltd", "tax_id": "27AABCP4321K1ZH", "country": "IN"}
+
+    def test_rules_saved_in_rupees(self):
+        self.assertEqual(self.rates(), [0, 5, 18, 40])
+        self.assertEqual(self.company["base_currency"], "INR")
+        self.assertEqual(books.list_invoices(self.conn), [])
+
+    def test_gstin_finds_our_side_despite_spacing(self):
+        row = books.ingest(self.conn, {"seller": self.KARNATAKA, "buyer": {"name": "SGT", "tax_id": "27 aapfu 0939f 1zv"},
+                                       "number": "BSI/2026/1187", "issue_date": "2026-11-18", "total": "70800"})
+        self.assertEqual((row["kind"], row["side_check"], row["currency"]), ("payable", "tax_id", "INR"))
+        row = books.ingest(self.conn, {"seller": self.us(), "buyer": self.PATIL, "number": "SGT/2026/0042",
+                                       "issue_date": "2026-11-20", "total": "23600"})
+        self.assertEqual(row["kind"], "receivable")
+
+    def test_cgst_sgst_on_inter_state_bill_is_flagged(self):
+        fail = {"rule": "IGST on inter-state supply", "result": "fail", "country": "IN",
+                "detail": "seller in Karnataka (29), place of supply Maharashtra (27): IGST 18% due, not CGST+SGST"}
+        row = self.bill(self.KARNATAKA, "BSI/2026/1187", "60000.00", "10800.00",
+                        tax_scenario="inter-state purchase of goods, Karnataka to Maharashtra", checks=[fail])
+        self.assertIn("FAIL IGST on inter-state supply", row["flags"])
+        self.assertEqual(row["total_cents"], 7080000)
+        ok = self.bill({**self.KARNATAKA, "name": "Bharat Steel"}, "BSI/2026/1188", "60000.00", "10800.00",
+                       checks=[{**fail, "result": "pass", "detail": None}])
+        self.assertEqual(ok["flags"], "")
+
+    def test_draft_rounds_paise_once_per_rate(self):
+        d = self.draft(self.PATIL, [
+            {"description": "GI pipe, HSN 7306", "quantity": "3", "unit_price": "333.33", "tax_rate": "18"},
+            {"description": "Washers, HSN 7318", "unit_price": "99.50", "tax_rate": "5"}])
+        # 999.99 x 18% = 179.9982 -> 180.00; 99.50 x 5% = 4.975 -> 4.98
+        self.assertEqual((d["subtotal_cents"], d["tax_cents"], d["total_cents"]), (109949, 18498, 128447))
+        self.assertEqual(d["currency"], "INR")
+
+    def test_issue_with_ifsc_account_and_prefix(self):
+        acct = books.add_bank_account(self.conn, None, {"account_number": "5010 0123 456789", "bank_code": "hdfc0001234",
+                                                        "bank_name": "HDFC Bank"}, "Karan")
+        books.set_bank_status(self.conn, acct["id"], "verified", "Karan", "cancelled cheque from the bank")
+        d = self.draft(self.PATIL, [{"description": "GI pipe", "quantity": "50", "unit_price": "400", "tax_rate": "18"}])
+        inv = books.issue_invoice(self.conn, d["id"], "Karan")["invoice"]
+        self.assertEqual(inv["number"], f"SGT/{books.invoice_prefix('{fy}', datetime.date.today())}/0001")
+        self.assertEqual(inv["total_cents"], 2360000)
+        page = books.render_invoice(self.conn, d["id"])
+        self.assertIn("50100123456789 HDFC0001234", page)
+        self.assertIn("27AAPFU0939F1ZV", page)
+
+    def test_intra_state_split_rounds_each_part(self):
+        d = self.draft(self.PATIL, [
+            {"description": "GI pipe", "code": "7306", "quantity": "3", "unit_price": "333.33", "tax_rate": "18"},
+            {"description": "Washers", "code": "7318", "unit_price": "99.50", "tax_rate": "5"}],
+            tax_split="CGST 50, SGST 50", place_of_supply="Maharashtra (27)")
+        # 18%: 9% of 999.99 = 89.9991 -> 90.00 twice; 5%: 2.5% of 99.50 = 2.4875 -> 2.49 twice
+        self.assertEqual((d["tax_cents"], d["total_cents"]), (18000 + 498, 109949 + 18498))
+        page = books.render_invoice(self.conn, d["id"])
+        for text in ("Tax Invoice", "HSN/SAC", "7306", "Place of supply: Maharashtra (27)",
+                     "CGST 9% on INR 999.99", "SGST 2.5% on INR 99.50", "INR 2.49"):
+            self.assertIn(text, page)
+        self.assertNotIn("Tax 18%", page)
+
+    def test_inter_state_igst_and_changing_split(self):
+        d = self.draft(self.KARNATAKA, [{"description": "Pipe", "quantity": "50", "unit_price": "400", "tax_rate": "18"}],
+                       tax_split=[{"name": "IGST", "share": 100}], place_of_supply="Karnataka (29)")
+        self.assertIn("IGST 18% on INR 20,000.00", books.render_invoice(self.conn, d["id"]))
+        with self.assertRaisesRegex(ValueError, "add up to 100"):
+            books.update_invoice(self.conn, d["id"], {"tax_split": "CGST 50, SGST 49"}, "Karan")
+        with self.assertRaisesRegex(ValueError, "like 'CGST 50"):
+            books.update_invoice(self.conn, d["id"], {"tax_split": "CGST half"}, "Karan")
+        books.update_invoice(self.conn, d["id"], {"tax_split": ""}, "Karan")
+        self.assertIn("Tax 18%", books.render_invoice(self.conn, d["id"]))
+        self.assertEqual(books.get_row(self.conn, d["id"])["total_cents"], 2360000)
+
+    def test_split_only_on_drafts(self):
+        row = books.ingest(self.conn, {"seller": self.KARNATAKA, "buyer": self.us(), "number": "1",
+                                       "issue_date": "2026-11-18", "total": "118"})
+        with self.assertRaisesRegex(ValueError, "only on drafts"):
+            books.update_invoice(self.conn, row["id"], {"tax_split": "IGST 100"}, "Karan")
+
+    def test_financial_year_prefix(self):
+        fy = lambda d: books.invoice_prefix("SGT/{fy}/", datetime.date.fromisoformat(d))
+        self.assertEqual((fy("2027-03-31"), fy("2027-04-01"), fy("2099-12-01")),
+                         ("SGT/2026-27/", "SGT/2027-28/", "SGT/2099-00/"))
+
+    def test_upi_payment_matched_by_invoice_number(self):
+        acct = books.add_bank_account(self.conn, None, {"account_number": "50100123456789", "bank_code": "HDFC0001234"}, "K")
+        books.set_bank_status(self.conn, acct["id"], "verified", "Karan", "bank letter")
+        d = self.draft(self.PATIL, [{"description": "GI pipe", "quantity": "50", "unit_price": "400", "tax_rate": "18"}])
+        inv = books.issue_invoice(self.conn, d["id"], "Karan")["invoice"]
+        books.import_statement(self.conn, acct["id"], {"transactions": [
+            {"date": "2026-12-02", "amount": "23600.00", "description": f"UPI/CR/412345678/PATIL HARDWARE/{inv['number']}"}]})
+        txn = books.list_txns(self.conn)[0]
+        top = books.suggest_matches(self.conn, txn["id"])[0]
+        self.assertEqual(top["invoice"]["id"], inv["id"])
+        self.assertIn("invoice number is in the payment text", top["reasons"])
+
+
+class NetherlandsTest(CountryTest):
+    country = "NL"
+    FJORD = {"name": "Fjord Data AS", "tax_id": "NO 987 654 325 MVA", "country": "NO"}
+
+    def test_domestic_bill_at_21_is_clean(self):
+        row = self.bill({"name": "Kantoorhuis Amstel B.V.", "tax_id": "NL112233442B01", "country": "NL"},
+                        "KA-2026-311", "1000.00", "210.00", checks=[{"rule": "rate fits supply", "result": "pass"}])
+        self.assertEqual((row["kind"], row["currency"], row["flags"]), ("payable", "EUR", ""))
+
+    def test_wrong_rate_on_services_is_flagged(self):
+        row = self.bill({"name": "Visser Advies B.V.", "tax_id": "NL004567894B01", "country": "NL"}, "2026-118",
+                        "1200.00", "108.00", checks=[{"rule": "rate fits supply", "result": "fail", "country": "NL",
+                                                      "detail": "9% charged on consulting; standard rate 21% applies"}])
+        self.assertIn("FAIL rate fits supply: 9% charged on consulting", row["flags"])
+
+    def test_reverse_charge_bill_from_norway(self):
+        row = self.bill(self.FJORD, "2026-207", "24000.00", "0", currency="NOK",
+                        tax_scenario="services bought from a Norwegian business: reverse charge, declare Dutch VAT",
+                        checks=[{"rule": "no foreign VAT charged", "result": "pass", "country": "NL"}])
+        self.assertEqual((row["kind"], row["currency"], row["tax_cents"], row["flags"]), ("payable", "NOK", 0, ""))
+        self.assertIn("reverse charge", row["tax_scenario"])
+
+    def test_mixed_rates_shown_per_rate(self):
+        d = self.draft({"name": "Blue Fern Studio", "country": "NL"}, [
+            {"description": "Tulip bulbs", "quantity": "10", "unit_price": "4.95", "tax_rate": "9"},
+            {"description": "Vase", "unit_price": "30.00", "tax_rate": "21"}])
+        self.assertEqual((d["subtotal_cents"], d["tax_cents"]), (7950, 446 + 630))  # 49.50 x 9% = 4.455 -> 4.46
+        page = books.render_invoice(self.conn, d["id"])
+        self.assertIn("Tax 9%", page)
+        self.assertIn("Tax 21%", page)
+
+    def test_intra_eu_sale_at_zero_with_wording(self):
+        d = self.draft({"name": "Rhein Handel GmbH", "tax_id": "DE136695976", "country": "DE"},
+                       [{"description": "Garden tools", "quantity": "20", "unit_price": "15", "tax_rate": "0"}],
+                       notes="VAT reverse charged: intra-Community supply")
+        self.assertEqual((d["subtotal_cents"], d["tax_cents"], d["total_cents"]), (30000, 0, 30000))
+        self.assertIn("intra-Community supply", books.render_invoice(self.conn, d["id"]))
+
+
+class NorwayTest(CountryTest):
+    country = "NO"
+
+    def test_org_number_with_mva_suffix_finds_our_side(self):
+        row = books.ingest(self.conn, {"seller": {"name": "Vestland Kontorservice AS", "tax_id": "812345672", "country": "NO"},
+                                       "buyer": {"name": "Fjord", "tax_id": "NO 987 654 325 MVA"},
+                                       "number": "5521", "issue_date": "2026-11-25", "subtotal": "8000", "tax": "2000",
+                                       "total": "10000"})
+        self.assertEqual((row["kind"], row["side_check"], row["currency"]), ("payable", "tax_id", "NOK"))
+
+    def test_missing_mva_on_seller_is_flagged(self):
+        row = self.bill({"name": "Vestland Kontorservice AS", "tax_id": "812345672", "country": "NO"}, "5521",
+                        "8000.00", "2000.00", checks=[{"rule": "seller org number followed by MVA", "result": "fail",
+                                                       "country": "NO", "detail": "MVA charged but no MVA after org number"}])
+        self.assertIn("FAIL seller org number followed by MVA", row["flags"])
+
+    def test_rates_and_export_without_mva(self):
+        self.assertEqual(self.rates(), [25, 15, 12, 0])
+        d = self.draft({"name": "Tulip Trading B.V.", "tax_id": "NL812345678B01", "country": "NL"},
+                       [{"description": "IT consulting", "quantity": "20", "unit_price": "1200", "tax_rate": "0"}],
+                       tax_scenario="service sold to a business abroad: no Norwegian MVA")
+        self.assertEqual((d["total_cents"], d["currency"]), (2400000, "NOK"))
+
+    def test_norwegian_iban(self):
+        acct = books.add_bank_account(self.conn, None, {"iban": "NO93 8601 1117 947", "currency": "NOK"}, "Karan")
+        self.assertEqual(acct["iban"], "NO9386011117947")
+        with self.assertRaisesRegex(ValueError, "not a valid IBAN"):
+            books.add_bank_account(self.conn, None, {"iban": "NO94 8601 1117 947"}, "Karan")
+
+
+class EvalGraderTest(unittest.TestCase):
+    """The grader itself: a right answer passes, a wrong one is caught."""
+
+    def test_grader(self):
+        case = next(c for c in FIX["cases"] if c["id"] == "in-inter-state-wrong-tax")
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()):
+                country_eval.prepare(out)
+                self.assertEqual(country_eval.grade(out), 1)  # nothing done yet
+            with contextlib.closing(books.connect(Path(out) / case["id"] / "books.db")) as conn:
+                self.assertIn("no rules saved for IN", country_eval.grade_case(conn, case))
+                books.set_rules(conn, "IN", FIX["rules"]["IN"], "claude")
+                invoice = {"seller": IndiaTest.KARNATAKA, "buyer": {"name": "x", "tax_id": "27AAPFU0939F1ZV"},
+                           "number": "BSI/2026/1187", "issue_date": "2026-11-18", "total": "70800",
+                           "tax_scenario": "inter-state purchase, Karnataka to Maharashtra",
+                           "checks": [{"rule": "tax type", "result": "pass"}]}
+                row = books.ingest(conn, invoice)
+                self.assertEqual(country_eval.grade_case(conn, case), ["no warn/fail check about igst"])
+                books.set_checks(conn, row["id"], {"tax_scenario": invoice["tax_scenario"], "checks": [
+                    {"rule": "tax type", "result": "fail", "detail": "IGST due between states"}]}, "claude")
+                self.assertEqual(country_eval.grade_case(conn, case), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

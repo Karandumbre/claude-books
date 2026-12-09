@@ -228,7 +228,7 @@ const tabs = {
         ${f("email", "Email", "email", "wide")}
         <label class="wide">Tax situation (Claude uses this to pick the rules)<input name="tax_regime"
           value="${esc(c.tax_regime)}" placeholder="e.g. GST registered, regular scheme; sells to businesses and consumers"></label>
-        ${f("invoice_prefix", "Invoice number prefix ({year} = year issued)")}
+        ${f("invoice_prefix", "Invoice number prefix ({year} = year, {fy} = financial year like 2026-27)")}
         ${f("next_invoice_no", "Next invoice number", "number")}
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
@@ -458,20 +458,23 @@ document.addEventListener("submit", e => {
 // ---------- invoices you send ----------
 
 function linesTable(d) {
-  const taxed = d.lines.some(l => l.tax_rate != null);
-  return `<h2>Line items</h2>` + (d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th>
+  const taxed = d.lines.some(l => l.tax_rate != null), coded = d.lines.some(l => l.item_code);
+  return `<h2>Line items</h2>` + (d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th>${coded ? "<th>Code</th>" : ""}
     <th class="num">Qty</th><th class="num">Unit</th>${taxed ? `<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
-    ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td><td class="num">${l.quantity ?? ""}</td>
+    ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td>${coded ? `<td>${esc(l.item_code)}</td>` : ""}<td class="num">${l.quantity ?? ""}</td>
       <td class="num">${dec(l.unit_price_cents)}</td>${taxed ? `<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
       <td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="bar">None extracted.</p>`);
 }
 
 const lineRow = (l = {}) => `<tr>
   <td><input name="description" value="${esc(l.description)}" aria-label="Description" style="width:100%"></td>
+  <td><input name="code" value="${esc(l.item_code)}" aria-label="Item code, e.g. HSN or SAC" size="6"></td>
   <td><input name="quantity" value="${l.quantity ?? 1}" aria-label="Quantity" size="4" inputmode="decimal"></td>
   <td><input name="unit_price" value="${dec(l.unit_price_cents)}" aria-label="Unit price" size="8" inputmode="decimal"></td>
   <td><input name="tax_rate" value="${l.tax_rate ?? ""}" aria-label="Tax rate, percent" size="4" inputmode="decimal"></td>
   <td><button class="link" type="button" data-remove-line aria-label="Remove line">✕</button></td></tr>`;
+
+const splitText = s => s ? JSON.parse(s).map(p => `${p.name} ${p.share}`).join(", ") : "";
 
 function draftEditor(d) {
   const i = d.invoice || {};
@@ -483,7 +486,9 @@ function draftEditor(d) {
     <p class="bar wide" style="margin:-4px 0 0">New customer? Add them under <button class="link" type="button" data-goto="contacts">Contacts</button> first.</p>
     <label>Due date (blank: from payment terms)<input name="due_date" type="date" value="${esc(i.due_date)}"></label>
     <label>Currency<input name="currency" value="${esc(i.currency || state.company?.base_currency)}"></label>
-    <div class="wide table-wrap"><table id="draft-lines"><thead><tr><th>Description</th><th>Qty</th><th>Unit price</th><th>Tax %</th><th></th></tr></thead>
+    <label>Place of supply (if required)<input name="place_of_supply" value="${esc(i.place_of_supply)}" placeholder="e.g. Maharashtra (27)"></label>
+    <label>Tax split (if required)<input name="tax_split" value="${esc(splitText(i.tax_split))}" placeholder="e.g. CGST 50, SGST 50"></label>
+    <div class="wide table-wrap"><table id="draft-lines"><thead><tr><th>Description</th><th>Code</th><th>Qty</th><th>Unit price</th><th>Tax %</th><th></th></tr></thead>
       <tbody>${lines.map(lineRow).join("")}</tbody></table>
       <button class="link" type="button" id="add-line" style="margin-top:6px">+ Add line</button></div>
     <label class="wide">Notes printed on the invoice<textarea name="notes" placeholder="e.g. VAT reverse charged">${esc(i.notes)}</textarea></label>
@@ -539,8 +544,8 @@ function bindDraft(aside, id) {
     const lines = [...form.querySelectorAll("#draft-lines tbody tr")]
       .map(tr => Object.fromEntries([...tr.querySelectorAll("input")].map(x => [x.name, x.value.trim()])))
       .filter(l => l.description || l.unit_price);
-    const fields = { customer_id: form.customer_id.value, due_date: form.due_date.value,
-                     currency: form.currency.value, notes: form.notes.value };
+    const fields = { customer_id: form.customer_id.value, due_date: form.due_date.value, currency: form.currency.value,
+                     notes: form.notes.value, place_of_supply: form.place_of_supply.value, tax_split: form.tax_split.value };
     write(id ? `/api/invoices/${id}/draft` : "/api/drafts", { fields, lines }, id ? "Draft saved" : "Draft created",
       d => { state.id = d.invoice.id; renderDetail(d); });
   };

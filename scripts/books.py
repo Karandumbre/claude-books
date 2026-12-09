@@ -40,7 +40,7 @@ SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
-            "subtotal", "tax", "total", "notes")
+            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split")
 ROLES = ("customer", "vendor", "both")
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
                   "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no")
@@ -58,10 +58,10 @@ NEW_COLUMNS = {
                 ("currency", "TEXT"), ("notes", "TEXT")],
     "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
-                 ("sent_at", "TEXT"), ("sent_to", "TEXT")],
+                 ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
-    "line_items": [("tax_rate", "REAL")],
+    "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT")],
     "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
 }
 
@@ -366,7 +366,12 @@ def update_invoice(conn, inv_id, fields, actor):
                 raise ValueError("issue_date: required")
         elif key == "currency":
             new, old, col = to_currency(value), before["currency"], "currency"
-        else:  # number, notes
+        elif key == "tax_split":
+            if before["issue_state"] != "draft":
+                raise ValueError("tax_split: only on drafts; recorded invoices keep the tax they show")
+            split = clean_split(value)
+            new, old, col = json.dumps(split) if split else None, before["tax_split"], "tax_split"
+        else:  # number, notes, place_of_supply
             new, old, col = (str(value or "").strip() or None), before[key], key
             if key == "number" and not new:
                 raise ValueError("number: required")
@@ -381,6 +386,10 @@ def update_invoice(conn, inv_id, fields, actor):
         sets = ", ".join(f"{c} = ?" for c in cols)
         try:
             conn.execute(f"UPDATE invoices SET {sets} WHERE id = ?", (*cols.values(), inv_id))
+            if "tax_split" in cols:  # tax per part changes the totals
+                store_lines(conn, inv_id, [tuple(r) for r in conn.execute(
+                    """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code
+                       FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv_id,))])
         except sqlite3.IntegrityError:
             raise ValueError("another invoice already has this kind, party and number")
         log(conn, actor, inv_id, "edited", diff)
@@ -780,28 +789,67 @@ def price_lines(lines):
             errors.append(str(e)); continue
         if unit is None:
             errors.append(f"{f}.unit_price: required"); continue
-        rows.append((desc, float(qty), unit, int((qty * unit).quantize(Decimal(1), ROUND_HALF_UP)), float(rate)))
+        rows.append((desc, float(qty), unit, int((qty * unit).quantize(Decimal(1), ROUND_HALF_UP)), float(rate),
+                     str(line.get("code") or "").strip() or None))
     if errors:
         raise ValueError("\n  ".join(errors))
     return rows
 
 
-def tax_by_rate(rows):
-    """{rate: [base_cents, tax_cents]}. Tax is rounded once per rate, as most countries require."""
+def clean_split(value):
+    """How each rate's tax is divided, e.g. India: CGST 50 + SGST 50 within a state, IGST 100 between states.
+    Accepts [{"name": "CGST", "share": 50}, ...] or the text "CGST 50, SGST 50". None means one undivided tax."""
+    if value in (None, "", []):
+        return None
+    if isinstance(value, str):
+        parts = []
+        for chunk in value.split(","):
+            m = re.fullmatch(r"\s*(.+?)\s+(\d+(?:\.\d+)?)\s*%?\s*", chunk)
+            if not m:
+                raise ValueError(f"tax_split: write it like 'CGST 50, SGST 50': {value!r}")
+            parts.append({"name": m[1], "share": m[2]})
+        value = parts
+    if not isinstance(value, list) or not all(isinstance(p, dict) for p in value):
+        raise ValueError('tax_split: a list like [{"name": "CGST", "share": 50}, {"name": "SGST", "share": 50}]')
+    out = []
+    for p in value:
+        name = str(p.get("name") or "").strip()
+        try:
+            share = Decimal(str(p.get("share")))
+        except InvalidOperation:
+            share = Decimal(-1)
+        if not name or not share.is_finite() or share <= 0:
+            raise ValueError("tax_split: each part needs a name and a share above 0")
+        out.append({"name": name, "share": float(share)})
+    if sum(Decimal(str(p["share"])) for p in out) != 100:
+        raise ValueError("tax_split: shares must add up to 100")
+    return out
+
+
+def tax_by_rate(rows, split=None):
+    """{rate: [base_cents, tax_cents, [(part name, part rate, part tax_cents)]]}.
+    Tax is rounded once per rate, or once per part when split, as tax authorities require."""
+    cents = lambda d: int(d.quantize(Decimal(1), ROUND_HALF_UP))
     groups = {}
     for row in rows:
-        groups.setdefault(row[4] or 0, [0, 0])[0] += row[3]
+        groups.setdefault(row[4] or 0, [0, 0, []])[0] += row[3]
     for rate, g in groups.items():
-        g[1] = int((Decimal(g[0]) * Decimal(str(rate)) / 100).quantize(Decimal(1), ROUND_HALF_UP))
+        if split and rate:
+            g[2] = [(p["name"], float(Decimal(str(rate)) * Decimal(str(p["share"])) / 100),
+                     cents(Decimal(g[0]) * Decimal(str(rate)) * Decimal(str(p["share"])) / 10000)) for p in split]
+            g[1] = sum(part[2] for part in g[2])
+        else:
+            g[1] = cents(Decimal(g[0]) * Decimal(str(rate)) / 100)
     return groups
 
 
 def store_lines(conn, inv_id, rows):
     conn.execute("DELETE FROM line_items WHERE invoice_id = ?", (inv_id,))
-    conn.executemany("""INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents, tax_rate)
-                        VALUES (?,?,?,?,?,?)""", [(inv_id, *r) for r in rows])
+    conn.executemany("""INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents,
+                          tax_rate, item_code) VALUES (?,?,?,?,?,?,?)""", [(inv_id, *r) for r in rows])
+    split = conn.execute("SELECT tax_split FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0]
     subtotal = sum(r[3] for r in rows)
-    tax = sum(g[1] for g in tax_by_rate(rows).values())
+    tax = sum(g[1] for g in tax_by_rate(rows, split and json.loads(split)).values())
     conn.execute("UPDATE invoices SET subtotal_cents = ?, tax_cents = ?, total_cents = ? WHERE id = ?",
                  (subtotal, tax, subtotal + tax, inv_id))
     return subtotal + tax
@@ -836,15 +884,18 @@ def create_draft(conn, data, actor="claude"):
     tax_checks = check(lambda: clean_checks(data.get("checks") or [])) or []
     scenario = str(data.get("tax_scenario") or "").strip() or None
     notes = str(data.get("notes") or "").strip() or None
+    place = str(data.get("place_of_supply") or "").strip() or None
+    split = check(lambda: clean_split(data.get("tax_split")))
     if errors:
         raise ValueError("draft not saved:\n  " + "\n  ".join(errors))
     with conn:
         pid = upsert_party(conn, {"name": contact["name"]} if contact else customer, "receivable")
         inv_id = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency, subtotal_cents,
-                 tax_cents, total_cents, notes, issue_state, tax_scenario)
-               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?)""",
-            (pid, f"DRAFT-{os.urandom(6).hex()}", issue_date, due_date, currency, notes, scenario)).lastrowid
+                 tax_cents, total_cents, notes, issue_state, tax_scenario, place_of_supply, tax_split)
+               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?, ?, ?)""",
+            (pid, f"DRAFT-{os.urandom(6).hex()}", issue_date, due_date, currency, notes, scenario, place,
+             json.dumps(split) if split else None)).lastrowid
         conn.execute("UPDATE invoices SET number = ? WHERE id = ?", (f"DRAFT-{inv_id}", inv_id))
         total = store_lines(conn, inv_id, rows)
         write_checks(conn, inv_id, tax_checks, scenario)
@@ -871,6 +922,13 @@ def our_bank_account(conn, currency):
     return dict(row) if row else None
 
 
+def invoice_prefix(prefix, day):
+    """{year} is the calendar year; {fy} the financial year, e.g. 2026-27."""
+    # shortcut: {fy} starts in April (India, and close to the UK); add a company setting for other start months.
+    fy = day.year if day.month >= 4 else day.year - 1
+    return prefix.replace("{year}", str(day.year)).replace("{fy}", f"{fy}-{(fy + 1) % 100:02d}")
+
+
 def issue_invoice(conn, inv_id, actor):
     """A person issues a draft: it gets the next number and today's date, and is locked."""
     actor = to_actor(actor)
@@ -883,7 +941,7 @@ def issue_invoice(conn, inv_id, actor):
         raise ValueError("add at least one line first")
     company = get_company(conn)
     today = datetime.date.today()
-    number = company["invoice_prefix"].replace("{year}", str(today.year)) + str(company["next_invoice_no"]).zfill(4)
+    number = invoice_prefix(company["invoice_prefix"], today) + str(company["next_invoice_no"]).zfill(4)
     if conn.execute("SELECT 1 FROM invoices WHERE kind = 'receivable' AND number = ?", (number,)).fetchone():
         raise ValueError(f"invoice number {number} is already used; change the next invoice number in Settings")
     terms = conn.execute("SELECT payment_terms_days FROM parties WHERE id = ?", (row["party_id"],)).fetchone()[0]
@@ -923,16 +981,23 @@ def render_invoice(conn, inv_id):
     e = lambda v: html.escape(str(v or ""))
     br = lambda v: e(v).replace("\n", "<br>")
     money = lambda c: f"{i['currency']} {c / 100:,.2f}"
-    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"]) for l in d["lines"]]
+    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"])
+            for l in d["lines"]]
+    rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
+    has_code = any(r[5] for r in rows)
+    split = json.loads(i["tax_split"]) if i["tax_split"] else None
     acct = d["pay_to"] if d["pay_to"] and d["pay_to"]["status"] == "verified" else our_bank_account(conn, i["currency"])
     banner = ("DRAFT: not a valid invoice" if i["issue_state"] == "draft"
               else "VOID" if i["status"] == "rejected" else "")
     lines_html = "".join(
-        f"<tr><td>{e(r[0])}</td><td class=n>{'' if r[1] is None else f'{r[1]:g}'}</td>"
+        f"<tr><td>{e(r[0])}</td>{f'<td>{e(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}</td>"
         f"<td class=n>{'' if r[2] is None else money(r[2])}</td>"
         f"<td class=n>{'' if r[4] is None else f'{r[4]:g}%'}</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
-    tax_html = "".join(f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
-                       for rate, g in sorted(tax_by_rate(rows).items()) if rows)
+    tax_html = "".join(
+        "".join(f"<tr><td>{e(name)} {part_rate:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>"
+                for name, part_rate, t in g[2]) if g[2] else
+        f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
+        for rate, g in sorted(tax_by_rate(rows, split).items()) if rows)
     if not rows or i["issue_state"] is None:  # invoices recorded from elsewhere: show the stored tax
         tax_html = f"<tr><td>Tax</td><td class=n>{money(i['tax_cents'])}</td></tr>"
     pay_html = (f"<p><strong>Payment</strong><br>{e(acct['account_holder'] or co.get('legal_name'))}<br>"
@@ -957,12 +1022,13 @@ def render_invoice(conn, inv_id):
     {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
     {f"<div>Registration: {e(co['registration_no'])}</div>" if co.get('registration_no') else ''}
     {f"<div>{e(co['email'])}</div>" if co.get('email') else ''}</div>
-  <div style="text-align:right"><h1>Invoice</h1><div><strong>{e(i['number'])}</strong></div>
-    <div>Date: {e(i['issue_date'])}</div>{f"<div>Due: {e(i['due_date'])}</div>" if i['due_date'] else ''}</div>
+  <div style="text-align:right"><h1>{e(rules.get('invoice_title') or 'Invoice')}</h1><div><strong>{e(i['number'])}</strong></div>
+    <div>Date: {e(i['issue_date'])}</div>{f"<div>Due: {e(i['due_date'])}</div>" if i['due_date'] else ''}
+    {f"<div>Place of supply: {e(i['place_of_supply'])}</div>" if i['place_of_supply'] else ''}</div>
 </div>
 <div><span class="mut">Bill to</span><br><strong>{e(cust['name'])}</strong><br>{br(cust['address'])}
   {f"<br>VAT / tax ID: {e(cust['tax_id'])}" if cust['tax_id'] else ''}</div>
-<table><thead><tr><th>Description</th><th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
+<table><thead><tr><th>Description</th>{f"<th>{e(rules.get('item_code_name') or 'Code')}</th>" if has_code else ''}<th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
 <tbody>{lines_html}</tbody></table>
 <table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(i['subtotal_cents'])}</td></tr>{tax_html}
 <tr><td>Total</td><td class=n>{money(i['total_cents'])}</td></tr></tbody></table>

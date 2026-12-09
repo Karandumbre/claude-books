@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS invoices (
   issue_state    TEXT CHECK (issue_state IN ('draft', 'issued')),  -- only for invoices created here; NULL if recorded
   sent_at        TEXT,
   sent_to        TEXT,
+  place_of_supply TEXT,  -- where the supply is taxed, when the country requires it (e.g. India: state and code)
+  tax_split      TEXT,   -- JSON: how each rate's tax is divided, e.g. [{"name":"CGST","share":50},{"name":"SGST","share":50}]
   UNIQUE (kind, party_id, number)
 );
 
@@ -108,7 +110,8 @@ CREATE TABLE IF NOT EXISTS line_items (
   quantity         REAL,
   unit_price_cents INTEGER,
   amount_cents     INTEGER NOT NULL,
-  tax_rate         REAL            -- percent; set on invoices created here
+  tax_rate         REAL,           -- percent; set on invoices created here
+  item_code        TEXT            -- e.g. HSN/SAC code in India
 );
 
 CREATE TABLE IF NOT EXISTS payments (
@@ -170,7 +173,7 @@ SELECT
   i.total_cents - COALESCE(pay.paid, 0) AS balance_cents,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
-  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email,
+  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split,
   CASE WHEN COALESCE(pay.paid, 0) = 0 THEN 'unpaid'
        WHEN COALESCE(pay.paid, 0) < i.total_cents THEN 'partial'
        ELSE 'paid' END AS payment_state,

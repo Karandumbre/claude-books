@@ -62,7 +62,9 @@ Ask Claude ("invoice Blue Fern for 10 hours of consulting at €95") or click **
 Claude picks tax rates and required wording from your country's rules and creates a **draft**; totals and tax per
 rate are calculated by the code. A person checks the draft and clicks **Issue**: it gets the next number in your
 sequence (for example `INV-2026-0001`, set in Settings), today's date, and is locked. Then print or save it as a PDF,
-email it (the **Email** button fills in the message), and mark it as sent. Claude can draft the email for you if it
+email it (the **Email** button fills in the message), and mark it as sent. Where the law asks for it, invoices show a
+tax split (India: CGST + SGST, or IGST), a code per line (HSN/SAC), the place of supply, and a heading such as
+"Tax Invoice"; numbers can follow the financial year (`{fy}` gives `2026-27`). Claude can draft the email for you if it
 has an email connector, but never sends without your OK.
 
 ## Bank statements
@@ -128,6 +130,23 @@ are not fetched from the bank automatically. Line items cannot be edited in the 
 ```bash
 python3 -m unittest discover tests
 ```
+
+`tests/test_countries.py` runs India, Netherlands and Norway scenarios (GSTIN and MVA tax IDs, rates, rounding per
+rate, CGST/SGST and IGST splits, HSN codes, place of supply, financial-year numbering, reverse charge, IFSC
+accounts, UPI payments) against sample rules.
+
+Those tests use hand-written rules. To check that Claude works out the right rules itself, run the country eval in
+`tests/country_cases.json`: eight invoices (correct ones, and ones with a known mistake such as CGST+SGST charged
+between states, a 9% rate on consulting in the NL, or a Norwegian seller without "MVA" after its org number).
+
+```bash
+python3 tests/country_eval.py prepare /tmp/books-eval
+for d in /tmp/books-eval/*/; do (cd "$d" && claude -p "$(cat prompt.txt)" --allowedTools "Bash Read Write WebSearch WebFetch"); done
+python3 tests/country_eval.py grade /tmp/books-eval
+```
+
+Each run starts from a fresh database with only the company profile, so Claude researches the rules every time.
+Add a case to the JSON file for each new country or mistake you want covered.
 
 ## License
 

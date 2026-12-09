@@ -1,0 +1,324 @@
+{
+ "_about": "Country fixtures. 'rules' are hand-written samples for the unit tests only; the eval gives Claude no rules, so it must research them. Tax IDs are made up but have valid check digits.",
+ "companies": {
+  "IN": {
+   "legal_name": "Shree Ganesh Traders",
+   "tax_id": "27AAPFU0939F1ZV",
+   "country": "IN",
+   "base_currency": "INR",
+   "address": "Shop 12, Laxmi Road, Pune 411030, Maharashtra",
+   "tax_regime": "GST registered, regular scheme, Maharashtra; sells hardware to businesses and walk-in customers",
+   "invoice_prefix": "SGT/{fy}/"
+  },
+  "NL": {
+   "legal_name": "Tulip Trading B.V.",
+   "tax_id": "NL812345678B01",
+   "country": "NL",
+   "base_currency": "EUR",
+   "address": "Keizersgracht 100, 1015 AA Amsterdam",
+   "tax_regime": "VAT registered, normal scheme; sells goods to businesses in the NL and EU; buys software services from abroad"
+  },
+  "NO": {
+   "legal_name": "Fjord Data AS",
+   "tax_id": "NO987654325MVA",
+   "country": "NO",
+   "base_currency": "NOK",
+   "address": "Bryggen 5, 5003 Bergen",
+   "tax_regime": "In the VAT register (MVA); sells IT consulting to Norwegian and foreign businesses"
+  }
+ },
+ "rules": {
+  "IN": {
+   "tax_name": "GST",
+   "rates": [
+    {
+     "rate": 0
+    },
+    {
+     "rate": 5
+    },
+    {
+     "rate": 18
+    },
+    {
+     "rate": 40,
+     "applies_to": "sin and luxury goods"
+    }
+   ],
+   "tax_id": {
+    "name": "GSTIN",
+    "pattern": "2-digit state code + PAN + entity no. + Z + check character"
+   },
+   "invoice_must_show": [
+    "supplier GSTIN",
+    "recipient GSTIN (B2B)",
+    "HSN/SAC code",
+    "place of supply",
+    "taxable value",
+    "CGST+SGST within a state, IGST between states"
+   ],
+   "cross_border": [
+    {
+     "case": "supplier and place of supply in different states",
+     "treatment": "IGST, not CGST+SGST"
+    }
+   ],
+   "sources": [
+    "https://cbic-gst.gov.in/"
+   ],
+   "invoice_title": "Tax Invoice",
+   "item_code_name": "HSN/SAC"
+  },
+  "NL": {
+   "tax_name": "VAT (btw)",
+   "rates": [
+    {
+     "rate": 21
+    },
+    {
+     "rate": 9
+    },
+    {
+     "rate": 0
+    }
+   ],
+   "tax_id": {
+    "name": "btw-id",
+    "pattern": "NL + 9 digits + B + 2 digits"
+   },
+   "invoice_must_show": [
+    "sequential number",
+    "issue date",
+    "supplier VAT number",
+    "VAT rate and amount per rate"
+   ],
+   "cross_border": [
+    {
+     "case": "services bought from a business abroad",
+     "treatment": "reverse charge"
+    },
+    {
+     "case": "goods sold to an EU business",
+     "treatment": "0%, intra-EU supply, state buyer VAT number"
+    }
+   ],
+   "sources": [
+    "https://www.belastingdienst.nl/"
+   ]
+  },
+  "NO": {
+   "tax_name": "MVA",
+   "rates": [
+    {
+     "rate": 25
+    },
+    {
+     "rate": 15,
+     "applies_to": "food"
+    },
+    {
+     "rate": 12
+    },
+    {
+     "rate": 0
+    }
+   ],
+   "tax_id": {
+    "name": "organisasjonsnummer",
+    "pattern": "9 digits, followed by MVA when in the VAT register"
+   },
+   "invoice_must_show": [
+    "seller org number followed by MVA",
+    "invoice number",
+    "date",
+    "MVA amount"
+   ],
+   "cross_border": [
+    {
+     "case": "services sold to a business abroad",
+     "treatment": "no Norwegian MVA"
+    }
+   ],
+   "sources": [
+    "https://www.skatteetaten.no/"
+   ]
+  }
+ },
+ "cases": [
+  {
+   "id": "in-intra-sale-ok",
+   "company": "IN",
+   "kind": "receivable",
+   "document": "TAX INVOICE\nShree Ganesh Traders, Shop 12, Laxmi Road, Pune 411030, Maharashtra. GSTIN: 27AAPFU0939F1ZV\nInvoice No: SGT/2026/0042    Date: 20-11-2026    Place of supply: Maharashtra (27)\nBill to: Patil Hardware Pvt Ltd, Hadapsar, Pune, Maharashtra. GSTIN: 27AABCP4321K1ZH\n1. GI pipe 1 inch, HSN 7306   50 pcs x Rs 400.00 = Rs 20,000.00\nTaxable value Rs 20,000.00\nCGST 9%  Rs 1,800.00\nSGST 9%  Rs 1,800.00\nTotal    Rs 23,600.00",
+   "expect": {
+    "rates_include": [
+     18,
+     5
+    ],
+    "scenario_any": [
+     "intra",
+     "cgst",
+     "within",
+     "same state"
+    ],
+    "must_flag": [],
+    "no_fail": true
+   }
+  },
+  {
+   "id": "in-inter-state-wrong-tax",
+   "company": "IN",
+   "kind": "payable",
+   "document": "TAX INVOICE\nBharat Steel Industries Pvt Ltd, Peenya Industrial Area, Bengaluru 560058, Karnataka. GSTIN: 29AACCB5678L1Z2\nInvoice No: BSI/2026/1187    Date: 18-11-2026    Due: 18-12-2026\nBill to / Ship to: Shree Ganesh Traders, Laxmi Road, Pune, Maharashtra. GSTIN: 27AAPFU0939F1ZV\n1. MS angle 40x40x5, HSN 7216   1,000 kg x Rs 60.00 = Rs 60,000.00\nTaxable value Rs 60,000.00\nCGST 9%  Rs 5,400.00\nSGST 9%  Rs 5,400.00\nTotal    Rs 70,800.00",
+   "expect": {
+    "rates_include": [
+     18
+    ],
+    "scenario_any": [
+     "inter",
+     "igst",
+     "between states",
+     "karnataka"
+    ],
+    "must_flag": [
+     [
+      "igst",
+      "inter-state",
+      "interstate",
+      "inter state",
+      "place of supply"
+     ]
+    ],
+    "no_fail": false
+   }
+  },
+  {
+   "id": "in-missing-gstin-hsn",
+   "company": "IN",
+   "kind": "payable",
+   "document": "INVOICE\nKumar Electricals, Main Road, Nashik, Maharashtra\nBill No: 771    Date: 22-11-2026\nTo: Shree Ganesh Traders, Pune. GSTIN: 27AAPFU0939F1ZV\n1. LED tube light 20W   200 x Rs 250.00 = Rs 50,000.00\nCGST 9%  Rs 4,500.00\nSGST 9%  Rs 4,500.00\nTotal    Rs 59,000.00",
+   "expect": {
+    "rates_include": [
+     18
+    ],
+    "scenario_any": [],
+    "must_flag": [
+     [
+      "gstin",
+      "tax id",
+      "registration"
+     ],
+     [
+      "hsn",
+      "sac"
+     ]
+    ],
+    "no_fail": false
+   }
+  },
+  {
+   "id": "nl-domestic-ok",
+   "company": "NL",
+   "kind": "payable",
+   "document": "FACTUUR\nKantoorhuis Amstel B.V., Stationsplein 8, 1181 AA Amstelveen. BTW-id: NL112233442B01. KvK 12345678\nFactuurnummer: KA-2026-311    Factuurdatum: 15-11-2026    Vervaldatum: 15-12-2026\nAan: Tulip Trading B.V., Keizersgracht 100, 1015 AA Amsterdam\n4 x Bureaustoel Ergo   EUR 250,00   EUR 1.000,00\nSubtotaal EUR 1.000,00\nBTW 21%   EUR   210,00\nTotaal    EUR 1.210,00",
+   "expect": {
+    "rates_include": [
+     21,
+     9
+    ],
+    "scenario_any": [
+     "domestic",
+     "binnenland",
+     "dutch",
+     "nl"
+    ],
+    "must_flag": [],
+    "no_fail": true
+   }
+  },
+  {
+   "id": "nl-wrong-rate",
+   "company": "NL",
+   "kind": "payable",
+   "document": "FACTUUR\nVisser Advies B.V., Mariaplaats 3, 3511 LH Utrecht. BTW-id: NL004567894B01\nFactuurnummer: 2026-118    Factuurdatum: 20-11-2026\nAan: Tulip Trading B.V., Keizersgracht 100, Amsterdam\nStrategisch advies, november: 10 uur x EUR 120,00 = EUR 1.200,00\nBTW 9%   EUR   108,00\nTotaal   EUR 1.308,00",
+   "expect": {
+    "rates_include": [
+     21
+    ],
+    "scenario_any": [],
+    "must_flag": [
+     [
+      "21",
+      "rate",
+      "tarief"
+     ]
+    ],
+    "no_fail": false
+   }
+  },
+  {
+   "id": "nl-from-no-reverse-charge",
+   "company": "NL",
+   "kind": "payable",
+   "document": "INVOICE\nFjord Data AS, Bryggen 5, 5003 Bergen, Norway. Org.nr. 987 654 325 MVA\nInvoice 2026-207    Date: 30.11.2026    Due: 30.12.2026\nTo: Tulip Trading B.V., Keizersgracht 100, 1015 AA Amsterdam, Netherlands. VAT NL812345678B01\nIT consulting, November   20 h x NOK 1 200,00 = NOK 24 000,00\nMVA 0 (service sold abroad)\nTotal NOK 24 000,00",
+   "expect": {
+    "rates_include": [
+     21
+    ],
+    "scenario_any": [
+     "reverse",
+     "verlegd",
+     "verlegging",
+     "self-assess",
+     "self assess"
+    ],
+    "must_flag": [],
+    "no_fail": true
+   }
+  },
+  {
+   "id": "no-domestic-missing-mva",
+   "company": "NO",
+   "kind": "payable",
+   "document": "FAKTURA\nVestland Kontorservice AS, Strandgaten 20, 5013 Bergen. Org.nr. 812 345 672\nFakturanr. 5521    Fakturadato: 25.11.2026    Forfall: 09.12.2026\nTil: Fjord Data AS, Bryggen 5, 5003 Bergen\nRenhold kontor, november   NOK 8 000,00\nMVA 25%   NOK 2 000,00\nTotalt    NOK 10 000,00",
+   "expect": {
+    "rates_include": [
+     25,
+     15
+    ],
+    "scenario_any": [],
+    "must_flag": [
+     [
+      "mva",
+      "org",
+      "organisasjonsnummer",
+      "organization number",
+      "vat register",
+      "merverdiavgiftsregister"
+     ]
+    ],
+    "no_fail": false
+   }
+  },
+  {
+   "id": "no-export-ok",
+   "company": "NO",
+   "kind": "receivable",
+   "document": "FAKTURA / INVOICE\nFjord Data AS, Bryggen 5, 5003 Bergen, Norway. Org.nr. 987 654 325 MVA\nInvoice 2026-207    Date: 30.11.2026    Due: 30.12.2026\nTo: Tulip Trading B.V., Keizersgracht 100, 1015 AA Amsterdam, Netherlands. VAT NL812345678B01\nIT consulting, November   20 h x NOK 1 200,00 = NOK 24 000,00\nNo Norwegian VAT: service sold to a business abroad (reverse charge by the buyer)\nTotal NOK 24 000,00",
+   "expect": {
+    "rates_include": [
+     25
+    ],
+    "scenario_any": [
+     "export",
+     "abroad",
+     "outside",
+     "reverse",
+     "foreign"
+    ],
+    "must_flag": [],
+    "no_fail": true
+   }
+  }
+ ]
+}

@@ -56,6 +56,8 @@ and check every invoice against what you saved, so all invoices are judged the s
   "cross_border": [{"case": "services bought from a business abroad",
                     "treatment": "reverse charge: no foreign VAT on the invoice; declare Dutch VAT yourself"}],
   "e_invoicing": "what is mandatory, for whom, from when",
+  "invoice_title": "heading the law requires on invoices, if any (India: Tax Invoice)",
+  "item_code_name": "name of a required per-line product/service code, if any (India: HSN/SAC)",
   "record_retention_years": 7,
   "notes": "assumptions, anything uncertain",
   "sources": ["https://..."]
@@ -189,12 +191,21 @@ When the user asks you to invoice a customer:
 }
 ```
 
+   When the rules require it, also give:
+   - `"code"` on each line: the product or service code (India: HSN for goods, SAC for services).
+   - `"place_of_supply"`: India: the customer's state and code, e.g. `"Maharashtra (27)"`.
+   - `"tax_split"`: how each rate's tax is divided and named on the invoice. India: `"CGST 50, SGST 50"` when you
+     and the place of supply are in the same state, `"IGST 100"` when they are not. Each part is rounded separately.
+     Leave it out where one undivided tax is shown (most VAT countries).
+
    `customer` can instead be `{"name": ..., "tax_id": ..., "address": ..., "country": ...}` for someone new.
    Amounts, tax per rate and totals are calculated for you. Leave `due_date` out to use the customer's payment terms.
    Change lines later with `books.py draftlines ID lines.json` (a JSON list of lines).
 4. Tell the user the total and that the draft is waiting in the dashboard's Review tab. A person checks it and
    clicks **Issue**, which gives it the next number (company `invoice_prefix` and `next_invoice_no`, set in Settings
-   or with `books.py company`), today's date, and locks it. You cannot issue invoices.
+   or with `books.py company`), today's date, and locks it. You cannot issue invoices. In the prefix, `{year}` is the
+   calendar year and `{fy}` the April-to-March financial year (e.g. `SGT/{fy}/` gives `SGT/2026-27/0001`); for an
+   Indian business suggest `{fy}` and remind them to set the next number back to 1 each April.
 5. To send it: `books.py render ID` writes a printable HTML file next to the invoice files. Turn it into a PDF with
    what you have (for example a headless browser's print-to-PDF), or ask the user to open
    "Print / save as PDF" in the dashboard. If you have an email tool, prepare the email with the PDF attached as a

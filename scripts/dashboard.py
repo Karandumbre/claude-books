@@ -133,6 +133,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("customer: choose a contact")
                 row = books.create_draft(conn, {"customer": {"id": int(f["customer_id"])}, "due_date": f.get("due_date"),
                                                 "currency": f.get("currency"), "notes": f.get("notes"),
+                                                "place_of_supply": f.get("place_of_supply"), "tax_split": f.get("tax_split"),
                                                 "lines": body.get("lines")}, actor)
                 return self.send(200, books.get_invoice(conn, row["id"]))
             if m := re.fullmatch(r"/api/invoices/(\d+)/draft", path):  # a draft's header and lines together
@@ -141,7 +142,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("customer: choose a contact")
                 party = books.get_contact(conn, int(f["customer_id"]))["contact"]["name"]
                 books.update_invoice(conn, inv_id, {"party": party, "due_date": f.get("due_date"),
-                                                    "currency": f.get("currency"), "notes": f.get("notes")}, actor)
+                                                    "currency": f.get("currency"), "notes": f.get("notes"),
+                                                    "place_of_supply": f.get("place_of_supply"),
+                                                    "tax_split": f.get("tax_split")}, actor)
                 return self.send(200, books.set_draft_lines(conn, inv_id, body.get("lines"), actor))
             if m := re.fullmatch(r"/api/invoices/(\d+)/issue", path):
                 return self.send(200, books.issue_invoice(conn, int(m[1]), actor))
