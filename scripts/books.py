@@ -16,11 +16,14 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=...]
   books.py rules [COUNTRY] | rules COUNTRY rules.json   (show, or save Claude's rules for a country)
   books.py taxcheck ID checks.json                      (replace an invoice's tax checks)
+  books.py draft invoice.json | draftlines ID lines.json (draft an invoice to send; a person issues it)
+  books.py render ID   (printable HTML of an invoice you send)    books.py sent ID --to EMAIL
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
 import argparse
 import datetime
+import html
 import json
 import os
 import re
@@ -36,7 +39,7 @@ EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
             "subtotal", "tax", "total", "notes")
 ROLES = ("customer", "vendor", "both")
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
-                  "country", "base_currency", "email", "tax_regime")
+                  "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no")
 CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
                   "payment_terms_days", "currency", "notes")
@@ -49,8 +52,11 @@ NEW_COLUMNS = {
                 ("address", "TEXT"), ("country", "TEXT"), ("payment_terms_days", "INTEGER"),
                 ("currency", "TEXT"), ("notes", "TEXT")],
     "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
-                 ("tax_scenario", "TEXT")],
-    "company": [("tax_regime", "TEXT")],
+                 ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
+                 ("sent_at", "TEXT"), ("sent_to", "TEXT")],
+    "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
+                ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
+    "line_items": [("tax_rate", "REAL")],
 }
 
 
@@ -331,6 +337,10 @@ def update_invoice(conn, inv_id, fields, actor):
     if unknown:
         raise ValueError(f"cannot edit: {', '.join(sorted(unknown))} (editable: {', '.join(EDITABLE)})")
     before = get_row(conn, inv_id)
+    if before["issue_state"] == "issued":
+        raise ValueError("issued invoices are locked; void it and draft a new one")
+    if before["issue_state"] == "draft" and set(fields) & {"kind", "number", "subtotal", "tax", "total"}:
+        raise ValueError("on a draft, totals come from the lines and the number is given when it is issued")
     cols, diff = {}, {}
     for key, value in fields.items():
         if key == "kind":
@@ -375,7 +385,12 @@ def set_status(conn, inv_id, status, actor):
     actor = to_actor(actor)
     if status not in STATUSES:
         raise ValueError(f"status: one of {', '.join(STATUSES)}")
-    old = get_row(conn, inv_id)["status"]
+    row = get_row(conn, inv_id)
+    old = row["status"]
+    if row["issue_state"] == "issued" and status not in (old, "rejected"):
+        raise ValueError("an issued invoice can only be voided (rejected); its number stays used")
+    if row["issue_state"] == "draft" and status == "approved":
+        raise ValueError("drafts are approved by issuing them")
     if old != status:
         with conn:
             conn.execute("UPDATE invoices SET status = ? WHERE id = ?", (status, inv_id))
@@ -426,6 +441,16 @@ def clean_field(key, value):
         if value not in ROLES:
             raise ValueError("role: one of customer, vendor, both")
         return value
+    if key == "next_invoice_no":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"next_invoice_no: a whole number: {value!r}")
+        if n < 1:
+            raise ValueError("next_invoice_no: 1 or more")
+        return n
+    if key == "invoice_prefix":
+        return str(value or "").strip() or "INV-{year}-"
     if key == "payment_terms_days":
         if value in (None, ""):
             return None
@@ -721,6 +746,224 @@ def set_checks(conn, inv_id, data, actor):
     return get_invoice(conn, inv_id)
 
 
+# ---------- invoices we create and send ----------
+
+def price_lines(lines):
+    """Validate lines and work out each amount. Rows match line_items columns."""
+    if not isinstance(lines, list) or not lines:
+        raise ValueError("lines: at least one line is required")
+    rows, errors = [], []
+    for n, line in enumerate(lines, 1):
+        f = f"lines[{n}]"
+        if not isinstance(line, dict):
+            errors.append(f"{f}: must be an object"); continue
+        desc = str(line.get("description") or "").strip()
+        if not desc:
+            errors.append(f"{f}.description: required")
+        try:
+            qty = Decimal(str(line["quantity"])) if line.get("quantity") not in (None, "") else Decimal(1)
+            rate = Decimal(str(line["tax_rate"])) if line.get("tax_rate") not in (None, "") else Decimal(0)
+        except InvalidOperation:
+            errors.append(f"{f}: quantity and tax_rate must be plain numbers"); continue
+        if not qty.is_finite() or not rate.is_finite() or not 0 <= rate <= 100:
+            errors.append(f"{f}.tax_rate: a percentage from 0 to 100"); continue
+        try:
+            unit = to_cents(line.get("unit_price"), f"{f}.unit_price")
+        except ValueError as e:
+            errors.append(str(e)); continue
+        if unit is None:
+            errors.append(f"{f}.unit_price: required"); continue
+        rows.append((desc, float(qty), unit, int((qty * unit).quantize(Decimal(1), ROUND_HALF_UP)), float(rate)))
+    if errors:
+        raise ValueError("\n  ".join(errors))
+    return rows
+
+
+def tax_by_rate(rows):
+    """{rate: [base_cents, tax_cents]}. Tax is rounded once per rate, as most countries require."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(row[4] or 0, [0, 0])[0] += row[3]
+    for rate, g in groups.items():
+        g[1] = int((Decimal(g[0]) * Decimal(str(rate)) / 100).quantize(Decimal(1), ROUND_HALF_UP))
+    return groups
+
+
+def store_lines(conn, inv_id, rows):
+    conn.execute("DELETE FROM line_items WHERE invoice_id = ?", (inv_id,))
+    conn.executemany("""INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents, tax_rate)
+                        VALUES (?,?,?,?,?,?)""", [(inv_id, *r) for r in rows])
+    subtotal = sum(r[3] for r in rows)
+    tax = sum(g[1] for g in tax_by_rate(rows).values())
+    conn.execute("UPDATE invoices SET subtotal_cents = ?, tax_cents = ?, total_cents = ? WHERE id = ?",
+                 (subtotal, tax, subtotal + tax, inv_id))
+    return subtotal + tax
+
+
+def create_draft(conn, data, actor="claude"):
+    """Draft an invoice to a customer. It gets its number when a person issues it."""
+    actor = to_actor(actor)
+    company = get_company(conn)
+    if not company:
+        raise ValueError("set up the company profile first (books.py company legal_name=...)")
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    errors = []
+
+    def check(fn):
+        try:
+            return fn()
+        except (ValueError, LookupError) as e:
+            errors.append(str(e).strip("'\""))
+
+    customer = data.get("customer")
+    if not isinstance(customer, dict) or not (customer.get("id") or str(customer.get("name") or "").strip()):
+        errors.append('customer: {"id": contact id} or {"name": ..., "tax_id": ..., "address": ..., "country": ...}')
+        customer = {}
+    contact = check(lambda: get_contact(conn, int(customer["id"]))["contact"]) if customer.get("id") else None
+    rows = check(lambda: price_lines(data.get("lines"))) or []
+    issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date")) or datetime.date.today().isoformat()
+    due_date = check(lambda: to_date(data.get("due_date"), "due_date"))
+    currency = check(lambda: to_currency(data.get("currency") or (contact or {}).get("currency")
+                                         or company["base_currency"]))
+    tax_checks = check(lambda: clean_checks(data.get("checks") or [])) or []
+    scenario = str(data.get("tax_scenario") or "").strip() or None
+    notes = str(data.get("notes") or "").strip() or None
+    if errors:
+        raise ValueError("draft not saved:\n  " + "\n  ".join(errors))
+    with conn:
+        pid = upsert_party(conn, {"name": contact["name"]} if contact else customer, "receivable")
+        inv_id = conn.execute(
+            """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency, subtotal_cents,
+                 tax_cents, total_cents, notes, issue_state, tax_scenario)
+               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?)""",
+            (pid, f"DRAFT-{os.urandom(6).hex()}", issue_date, due_date, currency, notes, scenario)).lastrowid
+        conn.execute("UPDATE invoices SET number = ? WHERE id = ?", (f"DRAFT-{inv_id}", inv_id))
+        total = store_lines(conn, inv_id, rows)
+        write_checks(conn, inv_id, tax_checks, scenario)
+        log(conn, actor, inv_id, "draft created", {"total_cents": total})
+    return get_row(conn, inv_id)
+
+
+def set_draft_lines(conn, inv_id, lines, actor):
+    actor = to_actor(actor)
+    row = get_row(conn, inv_id)
+    if row["issue_state"] != "draft":
+        raise ValueError("only a draft's lines can be changed")
+    rows = price_lines(lines)
+    with conn:
+        total = store_lines(conn, inv_id, rows)
+        log(conn, actor, inv_id, "lines changed", {"total_cents": [row["total_cents"], total], "lines": len(rows)})
+    return get_invoice(conn, inv_id)
+
+
+def our_bank_account(conn, currency):
+    """Our verified account to print, preferring one in the invoice's currency."""
+    row = conn.execute("""SELECT * FROM bank_accounts WHERE party_id IS NULL AND status = 'verified'
+                          ORDER BY currency IS ? DESC, id LIMIT 1""", (currency,)).fetchone()
+    return dict(row) if row else None
+
+
+def issue_invoice(conn, inv_id, actor):
+    """A person issues a draft: it gets the next number and today's date, and is locked."""
+    actor = to_actor(actor)
+    if actor.lower() == "claude":
+        raise ValueError("only a person can issue an invoice")
+    row = get_row(conn, inv_id)
+    if row["issue_state"] != "draft" or row["status"] == "rejected":
+        raise ValueError("only an open draft can be issued")
+    if not conn.execute("SELECT 1 FROM line_items WHERE invoice_id = ?", (inv_id,)).fetchone():
+        raise ValueError("add at least one line first")
+    company = get_company(conn)
+    today = datetime.date.today()
+    number = company["invoice_prefix"].replace("{year}", str(today.year)) + str(company["next_invoice_no"]).zfill(4)
+    if conn.execute("SELECT 1 FROM invoices WHERE kind = 'receivable' AND number = ?", (number,)).fetchone():
+        raise ValueError(f"invoice number {number} is already used; change the next invoice number in Settings")
+    terms = conn.execute("SELECT payment_terms_days FROM parties WHERE id = ?", (row["party_id"],)).fetchone()[0]
+    due = row["due_date"] or (str(today + datetime.timedelta(days=terms)) if terms is not None else None)
+    acct = our_bank_account(conn, row["currency"])
+    with conn:
+        conn.execute("""UPDATE invoices SET number = ?, issue_date = ?, due_date = ?, issue_state = 'issued',
+                          status = 'approved', pay_to_account_id = ? WHERE id = ?""",
+                     (number, today.isoformat(), due, acct and acct["id"], inv_id))
+        conn.execute("UPDATE company SET next_invoice_no = next_invoice_no + 1 WHERE id = 1")
+        log(conn, actor, inv_id, "issued", {"number": number, "was": row["number"]})
+    return get_invoice(conn, inv_id)
+
+
+def mark_sent(conn, inv_id, to, actor):
+    actor = to_actor(actor)
+    row = get_row(conn, inv_id)
+    if row["issue_state"] != "issued":
+        raise ValueError("only an issued invoice can be sent")
+    to = str(to or "").strip()
+    if not to:
+        raise ValueError("to: who it was sent to")
+    with conn:
+        conn.execute("UPDATE invoices SET sent_at = CURRENT_TIMESTAMP, sent_to = ? WHERE id = ?", (to, inv_id))
+        log(conn, actor, inv_id, "sent", {"to": to})
+    return get_invoice(conn, inv_id)
+
+
+def render_invoice(conn, inv_id):
+    """A self-contained printable HTML page of an invoice we send. Print or convert it to PDF."""
+    d = get_invoice(conn, inv_id)
+    i = d["invoice"]
+    if i["kind"] != "receivable":
+        raise ValueError("only invoices you send can be rendered")
+    co = get_company(conn) or {}
+    cust = get_contact(conn, i["party_id"])["contact"]
+    e = lambda v: html.escape(str(v or ""))
+    br = lambda v: e(v).replace("\n", "<br>")
+    money = lambda c: f"{i['currency']} {c / 100:,.2f}"
+    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"]) for l in d["lines"]]
+    acct = d["pay_to"] if d["pay_to"] and d["pay_to"]["status"] == "verified" else our_bank_account(conn, i["currency"])
+    banner = ("DRAFT: not a valid invoice" if i["issue_state"] == "draft"
+              else "VOID" if i["status"] == "rejected" else "")
+    lines_html = "".join(
+        f"<tr><td>{e(r[0])}</td><td class=n>{'' if r[1] is None else f'{r[1]:g}'}</td>"
+        f"<td class=n>{'' if r[2] is None else money(r[2])}</td>"
+        f"<td class=n>{'' if r[4] is None else f'{r[4]:g}%'}</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
+    tax_html = "".join(f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
+                       for rate, g in sorted(tax_by_rate(rows).items()) if rows)
+    if not rows or i["issue_state"] is None:  # invoices recorded from elsewhere: show the stored tax
+        tax_html = f"<tr><td>Tax</td><td class=n>{money(i['tax_cents'])}</td></tr>"
+    pay_html = (f"<p><strong>Payment</strong><br>{e(acct['account_holder'] or co.get('legal_name'))}<br>"
+                f"{'IBAN ' + e(acct['iban']) if acct['iban'] else e(acct['account_number']) + ' ' + e(acct['bank_code'])}"
+                f"{'<br>BIC ' + e(acct['bic']) if acct['bic'] else ''}{'<br>' + e(acct['bank_name']) if acct['bank_name'] else ''}"
+                f"<br>Reference: {e(i['number'])}</p>") if acct else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{e(i['number'])}</title>
+<style>
+  body {{ font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1c1c1a; max-width: 760px; margin: 32px auto; padding: 0 24px; }}
+  h1 {{ font-size: 22px; margin: 0 0 4px; }} .mut {{ color: #6a6964; }}
+  .top {{ display: flex; justify-content: space-between; gap: 24px; margin-bottom: 28px; }}
+  table {{ width: 100%; border-collapse: collapse; margin: 16px 0; }}
+  th, td {{ padding: 6px 8px; border-bottom: 1px solid #dddbd4; text-align: left; vertical-align: top; }}
+  th {{ font-size: 11px; color: #6a6964; }} .n {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+  .totals {{ width: 50%; margin-left: auto; }} .totals tr:last-child td {{ font-weight: 700; border-bottom: 2px solid #1c1c1a; }}
+  .banner {{ border: 2px solid #9a3f16; color: #9a3f16; padding: 8px; text-align: center; font-weight: 700; margin-bottom: 20px; }}
+  @media print {{ body {{ margin: 0 auto; }} }}
+</style></head><body>
+{f'<div class="banner">{e(banner)}</div>' if banner else ''}
+<div class="top">
+  <div><h1>{e(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
+    {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
+    {f"<div>Registration: {e(co['registration_no'])}</div>" if co.get('registration_no') else ''}
+    {f"<div>{e(co['email'])}</div>" if co.get('email') else ''}</div>
+  <div style="text-align:right"><h1>Invoice</h1><div><strong>{e(i['number'])}</strong></div>
+    <div>Date: {e(i['issue_date'])}</div>{f"<div>Due: {e(i['due_date'])}</div>" if i['due_date'] else ''}</div>
+</div>
+<div><span class="mut">Bill to</span><br><strong>{e(cust['name'])}</strong><br>{br(cust['address'])}
+  {f"<br>VAT / tax ID: {e(cust['tax_id'])}" if cust['tax_id'] else ''}</div>
+<table><thead><tr><th>Description</th><th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
+<tbody>{lines_html}</tbody></table>
+<table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(i['subtotal_cents'])}</td></tr>{tax_html}
+<tr><td>Total</td><td class=n>{money(i['total_cents'])}</td></tr></tbody></table>
+{f"<p>{br(i['notes'])}</p>" if i['notes'] else ''}
+{pay_html}
+</body></html>"""
+
+
 # ---------- reads ----------
 
 def get_row(conn, inv_id):
@@ -810,6 +1053,11 @@ def main(argv=None):
     # No verify command on purpose: only a person verifies bank details, in the dashboard.
     p = sub.add_parser("rules"); p.add_argument("country", nargs="?"); p.add_argument("file", nargs="?", help="JSON, or -")
     p = sub.add_parser("taxcheck"); p.add_argument("id", type=int); p.add_argument("file", help="JSON, or -")
+    p = sub.add_parser("draft"); p.add_argument("file", help="JSON, or -")
+    p = sub.add_parser("draftlines"); p.add_argument("id", type=int); p.add_argument("file", help="JSON list, or -")
+    p = sub.add_parser("render"); p.add_argument("id", type=int)
+    p = sub.add_parser("sent"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
+    # No issue command on purpose: a person issues invoices, in the dashboard.
     # No approve/reject command on purpose: approval is the bookkeeper's job, in the dashboard.
     a = ap.parse_args(argv)
     db = db_path(a.db)
@@ -867,6 +1115,17 @@ def main(argv=None):
                     out = get_rules(conn, a.country) or f"no rules saved for {a.country.upper()}"
                 else:
                     out = list_rules(conn)
+            elif a.cmd == "draft":
+                out = create_draft(conn, json.loads(read_input(a.file)), a.actor)
+            elif a.cmd == "draftlines":
+                out = set_draft_lines(conn, a.id, json.loads(read_input(a.file)), a.actor)
+            elif a.cmd == "render":
+                number = get_row(conn, a.id)["number"]
+                path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
+                path.write_text(render_invoice(conn, a.id))
+                out = {"file": str(path)}
+            elif a.cmd == "sent":
+                out = mark_sent(conn, a.id, a.to, a.actor)
             elif a.cmd == "taxcheck":
                 out = set_checks(conn, a.id, json.loads(read_input(a.file)), a.actor)
             elif a.cmd == "bank":

@@ -51,6 +51,7 @@
   textarea { min-height: 50px; resize: vertical; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .btn { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  a.btn { text-decoration: none; color: inherit; display: inline-block; }
   .btn.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
   .btn.danger { color: var(--warn); }
   .btn:focus-visible, nav button:focus-visible, .link:focus-visible, input:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
@@ -212,6 +213,8 @@ const tabs = {
         ${f("email", "Email", "email", "wide")}
         <label class="wide">Tax situation (Claude uses this to pick the rules)<input name="tax_regime"
           value="${esc(c.tax_regime)}" placeholder="e.g. GST registered, regular scheme; sells to businesses and consumers"></label>
+        ${f("invoice_prefix", "Invoice number prefix ({year} = year issued)")}
+        ${f("next_invoice_no", "Next invoice number", "number")}
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
       ${c.legal_name ? bankSection(accounts, null) : ""}</div>
@@ -229,7 +232,7 @@ const tabs = {
 
 async function kindView(kind, note) {
   const rows = await api(`/api/invoices?status=approved&kind=${kind}${state.openOnly ? "&open=1" : ""}`);
-  return `<div class="bar">${note} <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px">
+  return `<div class="bar">${note}${kind === "receivable" ? ` <button class="btn primary" id="new-invoice">New invoice</button>` : ""} <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px">
     <input type="checkbox" id="open-only" ${state.openOnly ? "checked" : ""}> Unpaid only</label></div>` + invoiceTable(rows);
 }
 
@@ -237,7 +240,8 @@ async function render() {
   document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === state.tab));
   try {
     $("#view").innerHTML = await tabs[state.tab]();
-    $("#setup").hidden = state.tab === "settings" || !!(await api("/api/company"));
+    state.company = await api("/api/company");
+    $("#setup").hidden = state.tab === "settings" || !!state.company;
     const review = await api("/api/invoices?status=needs_review");
     const c = $("#review-count"); c.textContent = review.length; c.hidden = !review.length;
   } catch (e) { $("#view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -247,6 +251,7 @@ async function render() {
 
 async function openInvoice(id) {
   state.id = id;
+  state.contacts = await api("/api/contacts").catch(() => []);
   try { renderDetail(await api(`/api/invoices/${id}`)); render(); } catch (e) { toast(e.message, true); }
 }
 
@@ -268,6 +273,7 @@ function renderDetail(d) {
       ${d.pay_to.status !== "verified" ? `<p class="bar" style="display:block">Verify it from
         ${i.kind === "payable" ? `the <button class="link" data-contact="${i.party_id}">${esc(i.party)}</button> contact`
           : `<button class="link" data-goto="settings">Settings</button>`}.</p>` : ""}` : ""}
+    ${i.issue_state ? ownInvoiceHtml(d) : `
     <form class="grid" id="edit">
       <label>Type<select name="kind">
         <option value="payable"${i.kind === "payable" ? " selected" : ""}>Payable (bill)</option>
@@ -287,17 +293,13 @@ function renderDetail(d) {
       ${i.status !== "approved" ? `<button class="btn primary" data-status="approved">Approve</button>` : ""}
       ${i.status !== "rejected" ? `<button class="btn danger" data-status="rejected">Reject</button>` : ""}
       ${i.status !== "needs_review" ? `<button class="btn" data-status="needs_review">Back to review</button>` : ""}
-    </div>
+    </div>`}
 
     ${checksSection(d)}
 
-    <h2>Line items</h2>
-    ${d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr></thead><tbody>
-      ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td><td class="num">${l.quantity ?? ""}</td>
-        <td class="num">${dec(l.unit_price_cents)}</td><td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>`
-      : `<p class="bar">None extracted.</p>`}
+    ${i.issue_state === "draft" ? "" : linesTable(d)}
 
-    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
+    ${i.issue_state === "draft" ? "" : `    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
     ${d.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th class="num">Amount</th><th>Method</th><th>Ref</th><th></th></tr></thead><tbody>
       ${d.payments.map(p => `<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}</td><td>${esc(p.method)}</td>
         <td>${esc(p.reference)}</td><td><button class="link" data-del-payment="${p.id}" aria-label="Remove payment of ${dec(p.amount_cents)}">remove</button></td></tr>`).join("")}
@@ -308,18 +310,23 @@ function renderDetail(d) {
       ${field("method", "Method", "")}
       ${field("reference", "Reference", "")}
       <div class="actions wide"><button class="btn" type="submit">Record payment</button></div>
-    </form>
+    </form>`}
 
     <h2>History</h2>
     <ul class="history">${d.history.map(h => `<li>${esc(h.at)} · <strong>${esc(h.actor)}</strong> ${esc(h.action)}
       ${h.detail ? `<br><code>${esc(h.detail)}</code>` : ""}</li>`).join("")}</ul>`;
 
   $("#close").onclick = closePanel;
-  $("#edit").onsubmit = e => {
+  bindDraft(aside, i.id);
+  if ($("#sent")) $("#sent").onsubmit = e => {
+    e.preventDefault();
+    write(`/api/invoices/${i.id}/sent`, { to: e.target.to.value }, "Marked as sent");
+  };
+  if ($("#edit")) $("#edit").onsubmit = e => {
     e.preventDefault();
     write(`/api/invoices/${i.id}`, { fields: Object.fromEntries(new FormData(e.target)) }, "Saved");
   };
-  $("#pay").onsubmit = e => {
+  if ($("#pay")) $("#pay").onsubmit = e => {
     e.preventDefault();
     write(`/api/invoices/${i.id}/payments`, Object.fromEntries(new FormData(e.target)), "Payment recorded");
   };
@@ -430,6 +437,102 @@ document.addEventListener("submit", e => {
   write("/api/bank-accounts", { party_id: e.target.dataset.party || null, fields }, "Bank account added", refreshOpen);
 });
 
+// ---------- invoices you send ----------
+
+function linesTable(d) {
+  const taxed = d.lines.some(l => l.tax_rate != null);
+  return `<h2>Line items</h2>` + (d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th>
+    <th class="num">Qty</th><th class="num">Unit</th>${taxed ? `<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
+    ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td><td class="num">${l.quantity ?? ""}</td>
+      <td class="num">${dec(l.unit_price_cents)}</td>${taxed ? `<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
+      <td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="bar">None extracted.</p>`);
+}
+
+const lineRow = (l = {}) => `<tr>
+  <td><input name="description" value="${esc(l.description)}" aria-label="Description" style="width:100%"></td>
+  <td><input name="quantity" value="${l.quantity ?? 1}" aria-label="Quantity" size="4" inputmode="decimal"></td>
+  <td><input name="unit_price" value="${dec(l.unit_price_cents)}" aria-label="Unit price" size="8" inputmode="decimal"></td>
+  <td><input name="tax_rate" value="${l.tax_rate ?? ""}" aria-label="Tax rate, percent" size="4" inputmode="decimal"></td>
+  <td><button class="link" type="button" data-remove-line aria-label="Remove line">✕</button></td></tr>`;
+
+function draftEditor(d) {
+  const i = d.invoice || {};
+  const lines = d.lines && d.lines.length ? d.lines : [{}];
+  return `<form id="draft" class="grid" style="margin-top:8px">
+    <label class="wide">Customer<select name="customer_id" required><option value="">Choose…</option>
+      ${(state.contacts || []).map(c => `<option value="${c.id}"${c.id === i.party_id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}
+    </select></label>
+    <p class="bar wide" style="margin:-4px 0 0">New customer? Add them under <button class="link" type="button" data-goto="contacts">Contacts</button> first.</p>
+    <label>Due date (blank: from payment terms)<input name="due_date" type="date" value="${esc(i.due_date)}"></label>
+    <label>Currency<input name="currency" value="${esc(i.currency || state.company?.base_currency)}"></label>
+    <div class="wide table-wrap"><table id="draft-lines"><thead><tr><th>Description</th><th>Qty</th><th>Unit price</th><th>Tax %</th><th></th></tr></thead>
+      <tbody>${lines.map(lineRow).join("")}</tbody></table>
+      <button class="link" type="button" id="add-line" style="margin-top:6px">+ Add line</button></div>
+    <label class="wide">Notes printed on the invoice<textarea name="notes" placeholder="e.g. VAT reverse charged">${esc(i.notes)}</textarea></label>
+    ${i.id ? `<p class="wide" style="margin:0">Subtotal ${money(i.subtotal_cents, i.currency)} · tax ${money(i.tax_cents, i.currency)} ·
+      <strong>total ${money(i.total_cents, i.currency)}</strong></p>` : ""}
+    <div class="actions wide"><button class="btn" type="submit">${i.id ? "Save draft" : "Create draft"}</button>
+      ${i.id ? `<a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Preview</a>
+        <button class="btn primary" type="button" id="issue">Issue invoice</button>
+        <button class="btn danger" type="button" data-status="rejected">Discard</button>` : ""}</div>
+  </form>
+  ${i.id ? `<p class="bar" style="display:block">Save before issuing. Issuing gives it the next number and today's date, and locks it.</p>` : ""}`;
+}
+
+function ownInvoiceHtml(d) {
+  const i = d.invoice, co = state.company?.legal_name || "";
+  if (i.issue_state === "draft" && i.status !== "rejected") return draftEditor(d);
+  if (i.issue_state === "draft") return `<p>Discarded draft.</p>
+    <div class="actions"><button class="btn" data-status="needs_review">Restore draft</button></div>`;
+  const mail = i.party_email ? `mailto:${encodeURIComponent(i.party_email)}?subject=${encodeURIComponent(`Invoice ${i.number} from ${co}`)}` +
+    `&body=${encodeURIComponent(`Hello,\n\nPlease find attached invoice ${i.number} for ${money(i.total_cents, i.currency)}` +
+    `${i.due_date ? `, due ${i.due_date}` : ""}.\n\nKind regards,\n${co}`)}` : "";
+  return `<p style="margin:8px 0">${i.status === "rejected" ? "Void." : `Issued ${esc(i.issue_date)}${i.due_date ? `, due ${esc(i.due_date)}` : ""}.`}
+      ${i.sent_at ? `Sent to ${esc(i.sent_to)} on ${esc(i.sent_at)} (UTC).` : "Not sent yet."}</p>
+    <div class="actions">
+      <a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Print / save as PDF</a>
+      ${mail && i.status !== "rejected" ? `<a class="btn" href="${esc(mail)}">Email…</a>` : ""}
+      ${i.status !== "rejected" ? `<button class="btn danger" data-status="rejected">Void</button>` : ""}
+    </div>
+    ${i.status !== "rejected" ? `<form class="grid" id="sent" style="margin-top:8px">
+      <label class="wide">Sent to (save the PDF, attach it to the email, then record it here)
+        <input name="to" type="email" value="${esc(i.sent_to || i.party_email)}" required></label>
+      <div class="actions wide"><button class="btn" type="submit">Mark as sent</button></div></form>` : ""}`;
+}
+
+async function newDraft() {
+  state.id = state.contact = null;
+  state.contacts = await api("/api/contacts").catch(() => []);
+  const aside = $("#detail");
+  showPanel();
+  aside.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+      <strong>New invoice</strong><button class="btn" id="close" aria-label="Close details">✕</button></div>
+    ${draftEditor({ invoice: null, lines: [] })}`;
+  $("#close").onclick = closePanel;
+  bindDraft(aside, null);
+}
+
+function bindDraft(aside, id) {
+  const form = aside.querySelector("#draft");
+  if (!form) return;
+  form.querySelector("#add-line").onclick = () => form.querySelector("#draft-lines tbody").insertAdjacentHTML("beforeend", lineRow());
+  form.onsubmit = e => {
+    e.preventDefault();
+    const lines = [...form.querySelectorAll("#draft-lines tbody tr")]
+      .map(tr => Object.fromEntries([...tr.querySelectorAll("input")].map(x => [x.name, x.value.trim()])))
+      .filter(l => l.description || l.unit_price);
+    const fields = { customer_id: form.customer_id.value, due_date: form.due_date.value,
+                     currency: form.currency.value, notes: form.notes.value };
+    write(id ? `/api/invoices/${id}/draft` : "/api/drafts", { fields, lines }, id ? "Draft saved" : "Draft created",
+      d => { state.id = d.invoice.id; renderDetail(d); });
+  };
+  const issue = form.querySelector("#issue");
+  if (issue) issue.onclick = () => {
+    if (confirm("Issue this invoice? It gets the next number and today's date, and cannot be changed afterwards."))
+      write(`/api/invoices/${id}/issue`, {}, "Invoice issued");
+  };
+}
+
 // ---------- contact panel ----------
 
 function showPanel() { $("#detail").hidden = false; $("#main").classList.add("open"); }
@@ -480,12 +583,15 @@ $("#view-wrap").addEventListener("click", e => {
   const go = e.target.closest("[data-goto]");
   if (go) { state.tab = localStorage.tab = go.dataset.goto; return render(); }
   if (e.target.id === "new-contact") return openContact(null);
+  if (e.target.id === "new-invoice") return newDraft();
   const contact = e.target.closest("[data-contact]");
   if (contact) return openContact(Number(contact.dataset.contact));
   const row = e.target.closest("[data-id]");
   if (row) openInvoice(Number(row.dataset.id));
 });
 $("#detail").addEventListener("click", e => {  // links inside the side panel
+  const rm = e.target.closest("[data-remove-line]");
+  if (rm) { const body = rm.closest("tbody"); if (body.rows.length > 1) rm.closest("tr").remove(); return; }
   const go = e.target.closest("[data-goto]");
   if (go) { state.tab = localStorage.tab = go.dataset.goto; return render(); }
   const contact = e.target.closest("[data-contact]");

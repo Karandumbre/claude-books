@@ -13,8 +13,11 @@ CREATE TABLE IF NOT EXISTS company (
   country         TEXT,            -- ISO 3166 two-letter code
   base_currency   TEXT NOT NULL DEFAULT 'USD',
   email           TEXT,
-  tax_regime      TEXT             -- e.g. "GST regular, registered; sells B2B and B2C". Columns from here on
-);                                 -- are added to older databases by books.migrate().
+  tax_regime      TEXT,            -- e.g. "GST regular, registered; sells B2B and B2C". Columns from here on
+                                   -- are added to older databases by books.migrate().
+  invoice_prefix  TEXT NOT NULL DEFAULT 'INV-{year}-',  -- {year} becomes the year an invoice is issued
+  next_invoice_no INTEGER NOT NULL DEFAULT 1
+);
 
 -- Contacts: customers, vendors, or both.
 -- Columns after tax_id are added to older databases by books.migrate().
@@ -50,6 +53,9 @@ CREATE TABLE IF NOT EXISTS invoices (
   side_check     TEXT,  -- how kind was confirmed: 'tax_id', 'name', or 'unconfirmed'
   pay_to_account_id INTEGER REFERENCES bank_accounts(id),  -- the account the invoice asks to be paid into
   tax_scenario   TEXT,  -- Claude's reading of the tax situation, e.g. "import of services NO -> NL, reverse charge"
+  issue_state    TEXT CHECK (issue_state IN ('draft', 'issued')),  -- only for invoices created here; NULL if recorded
+  sent_at        TEXT,
+  sent_to        TEXT,
   UNIQUE (kind, party_id, number)
 );
 
@@ -101,7 +107,8 @@ CREATE TABLE IF NOT EXISTS line_items (
   description      TEXT NOT NULL,
   quantity         REAL,
   unit_price_cents INTEGER,
-  amount_cents     INTEGER NOT NULL
+  amount_cents     INTEGER NOT NULL,
+  tax_rate         REAL            -- percent; set on invoices created here
 );
 
 CREATE TABLE IF NOT EXISTS payments (
@@ -140,6 +147,7 @@ SELECT
   i.total_cents - COALESCE(pay.paid, 0) AS balance_cents,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
+  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email,
   CASE WHEN COALESCE(pay.paid, 0) = 0 THEN 'unpaid'
        WHEN COALESCE(pay.paid, 0) < i.total_cents THEN 'partial'
        ELSE 'paid' END AS payment_state,
@@ -161,6 +169,9 @@ SELECT
          WHEN ba.status = 'unverified' THEN 'bank account not verified yet; '
          ELSE '' END ||
     COALESCE(ck.issues || '; ', '') ||
+    CASE WHEN i.issue_state = 'draft' AND NOT EXISTS (
+           SELECT 1 FROM bank_accounts WHERE party_id IS NULL AND status = 'verified')
+         THEN 'no verified bank account of yours to print on it; ' ELSE '' END ||
     CASE WHEN (SELECT country FROM company) IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM country_rules r WHERE r.country = (SELECT country FROM company))
          THEN 'no tax rules saved for ' || (SELECT country FROM company) || ' yet, so tax was not checked; ' ELSE '' END,

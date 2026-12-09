@@ -165,11 +165,51 @@ the vendor using contact details they already had, not ones printed on this invo
 They do not block saving. Re-read the invoice: if you misread a number, fix it with `books.py update`;
 if the invoice itself is wrong, leave it and tell the user, so the bookkeeper sees it.
 
+## Creating and sending invoices
+
+When the user asks you to invoice a customer:
+
+1. Make sure the customer is a contact (`books.py contacts`); you can also pass their details inline.
+2. Use the saved tax rules to pick each line's tax rate and any wording the invoice must carry
+   (for example "VAT reverse charged" for an EU business customer), and put that wording in `notes`.
+3. Write a draft and run `books.py draft draft.json`:
+
+```json
+{
+  "customer": {"id": 7},
+  "lines": [
+    {"description": "Consulting, November", "quantity": "10", "unit_price": "95.00", "tax_rate": "21"},
+    {"description": "Travel", "unit_price": "40.00", "tax_rate": "0"}
+  ],
+  "due_date": "2027-01-08",
+  "currency": "EUR",
+  "notes": "Thank you for your business.",
+  "tax_scenario": "domestic B2B service",
+  "checks": [{"rule": "rate fits supply", "result": "pass", "country": "NL"}]
+}
+```
+
+   `customer` can instead be `{"name": ..., "tax_id": ..., "address": ..., "country": ...}` for someone new.
+   Amounts, tax per rate and totals are calculated for you. Leave `due_date` out to use the customer's payment terms.
+   Change lines later with `books.py draftlines ID lines.json` (a JSON list of lines).
+4. Tell the user the total and that the draft is waiting in the dashboard's Review tab. A person checks it and
+   clicks **Issue**, which gives it the next number (company `invoice_prefix` and `next_invoice_no`, set in Settings
+   or with `books.py company`), today's date, and locks it. You cannot issue invoices.
+5. To send it: `books.py render ID` writes a printable HTML file next to the invoice files. Turn it into a PDF with
+   what you have (for example a headless browser's print-to-PDF), or ask the user to open
+   "Print / save as PDF" in the dashboard. If you have an email tool, prepare the email with the PDF attached as a
+   **draft** for the user to send, or send it only after the user has approved that exact recipient and text.
+   Then record it: `books.py sent ID --to customer@example.com`.
+
+Issued invoices cannot be edited. A mistake is fixed by voiding it in the dashboard and issuing a new one
+(credit notes are not supported yet).
+
 ## Things you must not do
 
 - Do not approve or reject invoices. There is no command for it on purpose: that is the bookkeeper's job.
 - Do not write to the database with your own SQL. Use `books.py` commands so every change is logged.
 - Do not record a payment unless the user tells you it was paid (amount and date, or "paid in full today").
+- Do not send an invoice or any email without the user's explicit OK for that recipient and message.
 - Do not verify bank accounts. There is no command for it: a person confirms details outside the invoice
   and marks them verified in the dashboard. Never tell the user an account is safe to pay because it
   appears on an invoice.

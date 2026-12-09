@@ -46,7 +46,7 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 | Tab | What it shows |
 | --- | --- |
 | Review | Invoices Claude entered that nobody has checked yet. Open one, compare with the original, fix, approve or reject. |
-| Payables / Receivables | Approved bills and invoices, with balance, due date and overdue days. Record or remove payments. |
+| Payables / Receivables | Approved bills and invoices, with balance, due date and overdue days. Record or remove payments. Create a new invoice from Receivables. |
 | All invoices | Everything, including rejected ones. |
 | Reports | Aging (not yet due, 1–30, 31–60, 61–90, 90+ days), cash in and out by month, invoiced by month. |
 | Contacts | Customers and vendors with tax ID, country, payment terms, bank accounts and their invoices. Add or correct them. |
@@ -55,6 +55,15 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 
 To share the books within a team, put the `books/` folder somewhere everyone's Claude can reach
 (a shared drive). SQLite handles a few people well; it is not meant for many people writing at once.
+
+## Sending invoices
+
+Ask Claude ("invoice Blue Fern for 10 hours of consulting at €95") or click **New invoice** under Receivables.
+Claude picks tax rates and required wording from your country's rules and creates a **draft**; totals and tax per
+rate are calculated by the code. A person checks the draft and clicks **Issue**: it gets the next number in your
+sequence (for example `INV-2026-0001`, set in Settings), today's date, and is locked. Then print or save it as a PDF,
+email it (the **Email** button fills in the message), and mark it as sent. Claude can draft the email for you if it
+has an email connector, but never sends without your OK.
 
 ## Tax rules for any country
 
@@ -98,7 +107,8 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 ## What it does not do
 
-It tracks invoices, bills, payments and contacts. It is not full accounting: no double-entry ledger, chart of accounts,
+It tracks invoices, bills, payments and contacts, and creates invoices to send. Credit notes and e-invoice formats
+(Peppol, India's IRN) are not supported yet. It is not full accounting: no double-entry ledger, chart of accounts,
 bank reconciliation, tax returns, or multi-company support. Line items cannot be edited in the dashboard
 (header fields and totals can).
 

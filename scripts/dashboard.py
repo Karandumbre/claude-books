@@ -81,6 +81,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bank-accounts":  # ?party=ID for a contact, none for our company
                 party = q.get("party")
                 return self.send(200, books.list_bank_accounts(conn, int(party) if party and party.isdigit() else None))
+            if m := re.fullmatch(r"/invoices/(\d+)/print", path):
+                return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8")
             if path.startswith("/files/"):
                 return self.send_file(unquote(path[len("/files/"):]))
             self.send(404, {"error": "not found"})
@@ -121,6 +123,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.get_invoice(conn, int(m[1])))
             if path == "/api/company":
                 return self.send(200, books.set_company(conn, body.get("fields") or {}, actor))
+            if path == "/api/drafts":
+                f = body.get("fields") or {}
+                if not str(f.get("customer_id") or "").isdigit():
+                    raise ValueError("customer: choose a contact")
+                row = books.create_draft(conn, {"customer": {"id": int(f["customer_id"])}, "due_date": f.get("due_date"),
+                                                "currency": f.get("currency"), "notes": f.get("notes"),
+                                                "lines": body.get("lines")}, actor)
+                return self.send(200, books.get_invoice(conn, row["id"]))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/draft", path):  # a draft's header and lines together
+                inv_id, f = int(m[1]), body.get("fields") or {}
+                if not str(f.get("customer_id") or "").isdigit():
+                    raise ValueError("customer: choose a contact")
+                party = books.get_contact(conn, int(f["customer_id"]))["contact"]["name"]
+                books.update_invoice(conn, inv_id, {"party": party, "due_date": f.get("due_date"),
+                                                    "currency": f.get("currency"), "notes": f.get("notes")}, actor)
+                return self.send(200, books.set_draft_lines(conn, inv_id, body.get("lines"), actor))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/issue", path):
+                return self.send(200, books.issue_invoice(conn, int(m[1]), actor))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/sent", path):
+                return self.send(200, books.mark_sent(conn, int(m[1]), body.get("to"), actor))
             if path == "/api/contacts":
                 return self.send(200, books.save_contact(conn, None, body.get("fields") or {}, actor))
             if m := re.fullmatch(r"/api/contacts/(\d+)", path):

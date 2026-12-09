@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import io
 import json
 import sqlite3
@@ -311,6 +312,108 @@ class BooksTest(unittest.TestCase):
         self.assertEqual(cli(["--db", str(self.db), "taxcheck", str(inv["id"]), str(f)]), 0)
         self.assertEqual(books.get_row(self.conn, inv["id"])["flags"], "WARN y")
 
+    # ----- invoices we create and send -----
+
+    def customer(self, **extra):
+        return books.save_contact(self.conn, None, {"name": "Fjord Data AS", "role": "customer",
+                                                    "payment_terms_days": "14", **extra}, "Priya")["contact"]
+
+    def draft(self, lines=None, **extra):
+        lines = lines or [{"description": "Consulting", "quantity": "10", "unit_price": "95.00", "tax_rate": "21"}]
+        return books.create_draft(self.conn, {"customer": {"id": self.customer()["id"]} if "customer" not in extra else None,
+                                              "lines": lines, **extra})
+
+    def test_draft_totals_round_tax_once_per_rate(self):
+        row = self.draft([{"description": "Consulting", "quantity": "10", "unit_price": "95.00", "tax_rate": "21"},
+                          {"description": "Support", "quantity": "3", "unit_price": "33.33", "tax_rate": "21"},
+                          {"description": "Book", "unit_price": "40", "tax_rate": "9"}])
+        # 21% of 1049.99 = 220.4979 -> 220.50 ; 9% of 40 = 3.60
+        self.assertEqual((row["subtotal_cents"], row["tax_cents"], row["total_cents"]), (108999, 22410, 131409))
+        self.assertEqual((row["number"], row["kind"], row["status"], row["issue_state"], row["currency"]),
+                         (f"DRAFT-{row['id']}", "receivable", "needs_review", "draft", "EUR"))
+        self.assertIsNone(row["side_check"])
+
+    def test_draft_errors_listed_together(self):
+        with self.assertRaises(ValueError) as e:
+            books.create_draft(self.conn, {"lines": [{"description": "", "unit_price": "x", "tax_rate": "150"}]})
+        for part in ("customer", "description", "tax_rate"):
+            self.assertIn(part, str(e.exception))
+        with self.assertRaisesRegex(ValueError, "at least one line"):
+            books.create_draft(self.conn, {"customer": {"name": "New Co"}, "lines": []})
+
+    def test_issue_numbers_dates_and_locks(self):
+        acct = books.add_bank_account(self.conn, None, {"iban": IBAN_A, "currency": "EUR"}, "Karan")
+        books.set_bank_status(self.conn, acct["id"], "verified", "Karan", "our bank statement")
+        first, second = self.draft(), books.create_draft(self.conn, {"customer": {"name": "Blue Fern"}, "lines": [{"description": "x", "unit_price": "1"}]})
+        with self.assertRaisesRegex(ValueError, "only a person"):
+            books.issue_invoice(self.conn, first["id"], "claude")
+        year, today = datetime.date.today().year, datetime.date.today()
+        d = books.issue_invoice(self.conn, first["id"], "Priya")["invoice"]
+        self.assertEqual((d["number"], d["status"], d["issue_state"], d["issue_date"], d["due_date"], d["pay_to_account_id"]),
+                         (f"INV-{year}-0001", "approved", "issued", today.isoformat(),
+                          (today + datetime.timedelta(days=14)).isoformat(), acct["id"]))
+        self.assertEqual(books.issue_invoice(self.conn, second["id"], "Priya")["invoice"]["number"], f"INV-{year}-0002")
+        self.assertEqual(books.get_company(self.conn)["next_invoice_no"], 3)
+        with self.assertRaisesRegex(ValueError, "locked"):
+            books.update_invoice(self.conn, first["id"], {"notes": "x"}, "Priya")
+        with self.assertRaisesRegex(ValueError, "voided"):
+            books.set_status(self.conn, first["id"], "needs_review", "Priya")
+        with self.assertRaisesRegex(ValueError, "only an open draft"):
+            books.issue_invoice(self.conn, first["id"], "Priya")
+        self.assertEqual(books.set_status(self.conn, first["id"], "rejected", "Priya")["status"], "rejected")
+
+    def test_number_already_used(self):
+        books.issue_invoice(self.conn, self.draft()["id"], "Priya")
+        books.set_company(self.conn, {"next_invoice_no": "1"}, "Karan")
+        again = books.create_draft(self.conn, {"customer": {"name": "Blue Fern"}, "lines": [{"description": "x", "unit_price": "1"}]})
+        with self.assertRaisesRegex(ValueError, "already used"):
+            books.issue_invoice(self.conn, again["id"], "Priya")
+
+    def test_draft_edits(self):
+        row = self.draft()
+        with self.assertRaisesRegex(ValueError, "come from the lines"):
+            books.update_invoice(self.conn, row["id"], {"total": "1"}, "Priya")
+        with self.assertRaisesRegex(ValueError, "issuing"):
+            books.set_status(self.conn, row["id"], "approved", "Priya")
+        d = books.set_draft_lines(self.conn, row["id"], [{"description": "Less", "unit_price": "100", "tax_rate": "21"}], "claude")
+        self.assertEqual((d["invoice"]["total_cents"], len(d["lines"]), d["history"][0]["action"]), (12100, 1, "lines changed"))
+        books.update_invoice(self.conn, row["id"], {"notes": "VAT reverse charged"}, "Priya")
+
+    def test_sent_only_after_issue(self):
+        row = self.draft()
+        with self.assertRaisesRegex(ValueError, "issued"):
+            books.mark_sent(self.conn, row["id"], "a@b.example", "claude")
+        books.issue_invoice(self.conn, row["id"], "Priya")
+        d = books.mark_sent(self.conn, row["id"], "ap@fjord.example", "claude")["invoice"]
+        self.assertEqual(d["sent_to"], "ap@fjord.example")
+        self.assertTrue(d["sent_at"])
+
+    def test_render(self):
+        acct = books.add_bank_account(self.conn, None, {"iban": IBAN_A}, "Karan")
+        books.set_bank_status(self.conn, acct["id"], "verified", "Karan", "statement")
+        row = self.draft([{"description": "<script>x</script>", "unit_price": "10", "tax_rate": "21"}])
+        page = books.render_invoice(self.conn, row["id"])
+        self.assertIn("DRAFT: not a valid invoice", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>x", page)
+        for text in ("Fjord Data AS", "Tax 21% on EUR 10.00", "EUR 12.10", "IBAN GB82WEST12345698765432", "Tulip Trading B.V."):
+            self.assertIn(text, page)
+        books.issue_invoice(self.conn, row["id"], "Priya")
+        self.assertNotIn("DRAFT", books.render_invoice(self.conn, row["id"]))
+        with self.assertRaisesRegex(ValueError, "only invoices you send"):
+            books.render_invoice(self.conn, books.ingest(self.conn, SAMPLE)["id"])
+
+    def test_cli_draft_render_sent(self):
+        f = Path(self.tmp.name) / "draft.json"
+        f.write_text(json.dumps({"customer": {"name": "Blue Fern"}, "lines": [{"description": "x", "unit_price": "5"}]}))
+        self.assertEqual(cli(["--db", str(self.db), "draft", str(f)]), 0)
+        inv = books.list_invoices(self.conn)[0]["id"]
+        self.assertEqual(cli(["--db", str(self.db), "render", str(inv)]), 0)
+        self.assertTrue((books.files_dir(self.db) / f"DRAFT-{inv}.html").exists())
+        self.assertEqual(cli(["--db", str(self.db), "sent", str(inv), "--to", "x@y.example"]), 1)  # not issued
+        with self.assertRaises(SystemExit):
+            cli(["--db", str(self.db), "issue", str(inv)])
+
     def test_cli_update_sends_back_to_review(self):
         inv = books.ingest(self.conn, SAMPLE)
         books.set_status(self.conn, inv["id"], "approved", "Priya")
@@ -375,7 +478,8 @@ class DashboardTest(unittest.TestCase):
     def test_page_and_api(self):
         self.assertEqual(self.req("/")[0], 200)
         code, body = self.req("/api/invoices")
-        self.assertEqual((code, len(json.loads(body))), (200, 1))
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(json.loads(body)), 1)  # other tests in this class add invoices
 
     def test_approve_needs_a_real_name_and_json(self):
         path = f"/api/invoices/{self.inv['id']}/status"
@@ -409,6 +513,23 @@ class DashboardTest(unittest.TestCase):
     def test_rules_api(self):
         rules = json.loads(self.req("/api/rules")[1])
         self.assertEqual((rules[0]["country"], rules[0]["rules"]["tax_name"]), ("NL", "VAT (btw)"))
+
+    def test_draft_issue_print_api(self):
+        with contextlib.closing(books.connect(self.db)) as c:
+            cust = books.save_contact(c, None, {"name": "Api Customer", "role": "customer"}, "Priya")["contact"]["id"]
+        line = [{"description": "Work", "quantity": "2", "unit_price": "50", "tax_rate": "21"}]
+        code, body = self.req("/api/drafts", {"fields": {"customer_id": str(cust)}, "lines": line, "actor": "Priya"})
+        self.assertEqual(code, 200)
+        inv = json.loads(body)["invoice"]["id"]
+        code, body = self.req(f"/api/invoices/{inv}/draft", {"fields": {"customer_id": str(cust), "notes": "Thanks"},
+                                                             "lines": line * 2, "actor": "Priya"})
+        self.assertEqual(json.loads(body)["invoice"]["total_cents"], 24200)
+        self.assertEqual(self.req(f"/api/invoices/{inv}/issue", {"actor": "claude"})[0], 400)
+        code, body = self.req(f"/api/invoices/{inv}/issue", {"actor": "Priya"})
+        self.assertEqual(json.loads(body)["invoice"]["issue_state"], "issued")
+        code, body = self.req(f"/invoices/{inv}/print")
+        self.assertEqual(code, 200)
+        self.assertIn(b"Api Customer", body)
 
     def test_files_cannot_escape_folder(self):
         self.assertEqual(self.req("/files/a.txt"), (200, b"original"))
