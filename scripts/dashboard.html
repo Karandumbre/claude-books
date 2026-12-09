@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Books</title>
+<style>
+  :root {
+    --bg: #f5f4f0; --card: #fff; --fg: #1c1c1a; --mut: #6a6964; --line: #dddbd4;
+    --acc: #1e5b47; --acc-bg: #e4efe9; --warn: #9a3f16; --warn-bg: #fbece3; --hover: #efeee8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 10px 20px; background: var(--card); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; }
+  nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  nav button { border: 0; background: none; padding: 6px 12px; border-radius: 6px; font: inherit; cursor: pointer; color: var(--mut); }
+  nav button[aria-selected="true"] { background: var(--fg); color: #fff; }
+  nav .count { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px; background: var(--warn); color: #fff; font-size: 12px; }
+  [hidden] { display: none !important; }
+  .who { margin-left: auto; display: flex; gap: 6px; align-items: center; color: var(--mut); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr); }
+  main.open { grid-template-columns: minmax(0, 1fr) minmax(360px, 460px); }
+  #view { padding: 16px 20px; min-width: 0; }
+  .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; color: var(--mut); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { font-weight: 600; font-size: 12px; color: var(--mut); background: #fafaf7; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  tbody tr.click { cursor: pointer; }
+  tbody tr.click:hover, tbody tr.sel { background: var(--hover); }
+  .link { border: 0; background: none; padding: 0; font: inherit; color: var(--acc); cursor: pointer; text-decoration: underline; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--hover); }
+  .pill.needs_review, .pill.overdue { background: var(--warn-bg); color: var(--warn); }
+  .pill.approved, .pill.paid { background: var(--acc-bg); color: var(--acc); }
+  .pill.rejected { text-decoration: line-through; }
+  .flag { color: var(--warn); }
+  .empty { padding: 32px; text-align: center; color: var(--mut); background: var(--card); border: 1px solid var(--line); }
+  h2 { font-size: 15px; margin: 20px 0 8px; }
+  h2:first-child { margin-top: 0; }
+  aside { background: var(--card); border-left: 1px solid var(--line); padding: 16px 20px; height: calc(100vh - 51px); overflow: auto; position: sticky; top: 0; }
+  aside h2 { margin-top: 18px; }
+  .flags { background: var(--warn-bg); color: var(--warn); padding: 8px 10px; border-radius: 6px; margin: 10px 0; }
+  form.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+  form.grid .wide { grid-column: 1 / -1; }
+  label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--mut); }
+  input, select, textarea { font: inherit; color: var(--fg); padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  textarea { min-height: 50px; resize: vertical; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .btn { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  .btn.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
+  .btn.danger { color: var(--warn); }
+  .btn:focus-visible, nav button:focus-visible, .link:focus-visible, input:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+  .history { font-size: 12px; color: var(--mut); list-style: none; padding: 0; margin: 0; }
+  .history li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .history code { font-size: 11px; word-break: break-word; white-space: normal; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 16px; border-radius: 6px; background: var(--fg); color: #fff; display: none; max-width: 90vw; }
+  #toast.err { background: var(--warn); }
+  @media (max-width: 900px) { main.open { grid-template-columns: 1fr; } aside { position: static; height: auto; border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Books</h1>
+  <nav role="tablist" aria-label="Views">
+    <button role="tab" data-tab="review">Review <span class="count" id="review-count" hidden></span></button>
+    <button role="tab" data-tab="payable">Payables</button>
+    <button role="tab" data-tab="receivable">Receivables</button>
+    <button role="tab" data-tab="all">All invoices</button>
+    <button role="tab" data-tab="reports">Reports</button>
+    <button role="tab" data-tab="activity">Activity</button>
+  </nav>
+  <label class="who">Your name <input id="actor" autocomplete="name" placeholder="for the change log" size="14"></label>
+</header>
+<main id="main">
+  <section id="view" aria-live="polite"></section>
+  <aside id="detail" hidden></aside>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { tab: localStorage.tab || "review", id: null, openOnly: true };
+const actorEl = $("#actor");
+actorEl.value = localStorage.actor || "";
+actorEl.addEventListener("change", () => localStorage.actor = actorEl.value.trim());
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const dec = c => c == null ? "" : (c / 100).toFixed(2);
+const money = (c, cur) => {
+  if (c == null) return "";
+  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD" }).format(c / 100); }
+  catch { return dec(c) + " " + esc(cur); }
+};
+const today = () => new Date().toLocaleDateString("en-CA");
+
+function toast(msg, err) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block";
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = "none", err ? 6000 : 2500);
+}
+
+async function api(path, body) {
+  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ ...body, actor: actorEl.value.trim() }) } : {};
+  const r = await fetch(path, opts);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function write(path, body, okMsg) {
+  if (!actorEl.value.trim()) { actorEl.focus(); return toast("Enter your name first, so the change log shows who did it.", true); }
+  try { const d = await api(path, body); toast(okMsg); renderDetail(d); render(); }
+  catch (e) { toast(e.message, true); }
+}
+
+// ---------- list views ----------
+
+function statusPills(i) {
+  const p = [`<span class="pill ${i.status}">${i.status.replace("_", " ")}</span>`];
+  if (i.status === "approved") {
+    if (i.days_overdue > 0) p.push(`<span class="pill overdue">${i.days_overdue}d overdue</span>`);
+    else p.push(`<span class="pill ${i.payment_state}">${i.payment_state}</span>`);
+  }
+  return p.join(" ");
+}
+
+function invoiceTable(rows) {
+  if (!rows.length) return `<div class="empty">Nothing here.</div>`;
+  return `<div class="table-wrap"><table><thead><tr>
+    <th>Number</th><th>Type</th><th>Party</th><th>Issued</th><th>Due</th>
+    <th class="num">Total</th><th class="num">Balance</th><th>Status</th><th>Checks</th></tr></thead><tbody>
+    ${rows.map(i => `<tr class="click${i.id === state.id ? " sel" : ""}" data-id="${i.id}">
+      <td><button class="link" data-id="${i.id}">${esc(i.number)}</button></td>
+      <td>${i.kind === "payable" ? "Bill" : "Invoice"}</td>
+      <td>${esc(i.party)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
+      <td class="num">${money(i.total_cents, i.currency)}</td>
+      <td class="num">${money(i.balance_cents, i.currency)}</td>
+      <td>${statusPills(i)}</td>
+      <td class="flag">${i.flags ? "⚠ " + esc(i.flags) : ""}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+const tabs = {
+  async review() {
+    const rows = await api("/api/invoices?status=needs_review");
+    return `<div class="bar">Extracted by Claude, waiting for a person to check against the original file.</div>` + invoiceTable(rows);
+  },
+  payable: () => kindView("payable", "Bills you owe (approved)."),
+  receivable: () => kindView("receivable", "Invoices customers owe you (approved)."),
+  async all() { return invoiceTable(await api("/api/invoices")); },
+  async reports() {
+    const s = await api("/api/summary");
+    const agingRows = s.aging.map(a => `<tr><td>${a.kind === "payable" ? "Payables" : "Receivables"}</td><td>${esc(a.currency)}</td>
+      ${["current", "d1_30", "d31_60", "d61_90", "d90_plus", "open"].map(k => `<td class="num">${money(a[k + "_cents"], a.currency)}</td>`).join("")}
+      <td class="num">${a.open_invoices}</td></tr>`).join("");
+    const monthTable = (rows, key, label) => rows.length ? `<div class="table-wrap"><table><thead><tr><th>Month</th><th>Type</th><th>Currency</th>
+      ${key === "billed_cents" ? "<th class=num>Invoices</th>" : ""}<th class="num">${label}</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${esc(r.month)}</td><td>${r.kind === "payable" ? (key === "paid_cents" ? "Paid out" : "Bills") : (key === "paid_cents" ? "Received" : "Invoiced")}</td>
+        <td>${esc(r.currency)}</td>${key === "billed_cents" ? `<td class="num">${r.invoices}</td>` : ""}
+        <td class="num">${money(r[key], r.currency)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">No approved data yet.</div>`;
+    return `<h2>Aging of open balances</h2>
+      ${agingRows ? `<div class="table-wrap"><table><thead><tr><th></th><th>Currency</th><th class="num">Not yet due</th><th class="num">1–30 days</th>
+        <th class="num">31–60</th><th class="num">61–90</th><th class="num">90+</th><th class="num">Total open</th><th class="num">Invoices</th></tr></thead>
+        <tbody>${agingRows}</tbody></table></div>` : `<div class="empty">No open approved invoices.</div>`}
+      <h2>Cash moved by month</h2>${monthTable(s.monthly_cash, "paid_cents", "Amount")}
+      <h2>Invoiced by month</h2>${monthTable(s.monthly_billed, "billed_cents", "Total")}
+      <p class="bar">Only approved invoices count in reports.</p>`;
+  },
+  async activity() {
+    const rows = await api("/api/activity");
+    if (!rows.length) return `<div class="empty">No activity yet.</div>`;
+    return `<div class="table-wrap"><table><thead><tr><th>When (UTC)</th><th>Who</th><th>Action</th><th>Invoice</th><th>Detail</th></tr></thead><tbody>
+      ${rows.map(a => `<tr${a.invoice_id ? ` class="click" data-id="${a.invoice_id}"` : ""}><td>${esc(a.at)}</td><td>${esc(a.actor)}</td>
+        <td>${esc(a.action)}</td><td>${a.invoice_id ? `<button class="link" data-id="${a.invoice_id}">${esc(a.number)}</button>` : ""}</td>
+        <td style="white-space:normal"><code>${esc(a.detail)}</code></td></tr>`).join("")}</tbody></table></div>`;
+  },
+};
+
+async function kindView(kind, note) {
+  const rows = await api(`/api/invoices?status=approved&kind=${kind}${state.openOnly ? "&open=1" : ""}`);
+  return `<div class="bar">${note} <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px">
+    <input type="checkbox" id="open-only" ${state.openOnly ? "checked" : ""}> Unpaid only</label></div>` + invoiceTable(rows);
+}
+
+async function render() {
+  document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === state.tab));
+  try {
+    $("#view").innerHTML = await tabs[state.tab]();
+    const review = await api("/api/invoices?status=needs_review");
+    const c = $("#review-count"); c.textContent = review.length; c.hidden = !review.length;
+  } catch (e) { $("#view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+}
+
+// ---------- detail panel ----------
+
+async function openInvoice(id) {
+  state.id = id;
+  try { renderDetail(await api(`/api/invoices/${id}`)); render(); } catch (e) { toast(e.message, true); }
+}
+
+function renderDetail(d) {
+  const i = d.invoice, aside = $("#detail");
+  aside.hidden = false; $("#main").classList.add("open");
+  const field = (name, label, value, type = "text", cls = "") =>
+    `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
+  aside.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+      <div><strong>${i.kind === "payable" ? "Bill from" : "Invoice to"} ${esc(i.party)}</strong><br>
+        <span class="bar" style="margin:0">#${esc(i.number)} · ${statusPills(i)}</span></div>
+      <button class="btn" id="close" aria-label="Close details">✕</button>
+    </div>
+    ${i.source_file ? `<p><a href="/files/${encodeURIComponent(i.source_file)}" target="_blank" rel="noopener">Open original file (${esc(i.source_file)})</a></p>` : `<p class="bar">No original file attached.</p>`}
+    ${i.flags ? `<div class="flags">⚠ ${esc(i.flags)}</div>` : ""}
+    <form class="grid" id="edit">
+      <label>Type<select name="kind">
+        <option value="payable"${i.kind === "payable" ? " selected" : ""}>Payable (bill)</option>
+        <option value="receivable"${i.kind === "receivable" ? " selected" : ""}>Receivable (invoice)</option></select></label>
+      ${field("number", "Number", i.number)}
+      ${field("party", i.kind === "payable" ? "Vendor" : "Customer", i.party, "text", "wide")}
+      ${field("issue_date", "Issue date", i.issue_date, "date")}
+      ${field("due_date", "Due date", i.due_date, "date")}
+      ${field("subtotal", "Subtotal", dec(i.subtotal_cents), "number")}
+      ${field("tax", "Tax", dec(i.tax_cents), "number")}
+      ${field("total", "Total", dec(i.total_cents), "number")}
+      ${field("currency", "Currency", i.currency)}
+      <label class="wide">Notes<textarea name="notes">${esc(i.notes)}</textarea></label>
+      <div class="actions wide"><button class="btn" type="submit">Save changes</button></div>
+    </form>
+    <div class="actions">
+      ${i.status !== "approved" ? `<button class="btn primary" data-status="approved">Approve</button>` : ""}
+      ${i.status !== "rejected" ? `<button class="btn danger" data-status="rejected">Reject</button>` : ""}
+      ${i.status !== "needs_review" ? `<button class="btn" data-status="needs_review">Back to review</button>` : ""}
+    </div>
+
+    <h2>Line items</h2>
+    ${d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr></thead><tbody>
+      ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td><td class="num">${l.quantity ?? ""}</td>
+        <td class="num">${dec(l.unit_price_cents)}</td><td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>`
+      : `<p class="bar">None extracted.</p>`}
+
+    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
+    ${d.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th class="num">Amount</th><th>Method</th><th>Ref</th><th></th></tr></thead><tbody>
+      ${d.payments.map(p => `<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}</td><td>${esc(p.method)}</td>
+        <td>${esc(p.reference)}</td><td><button class="link" data-del-payment="${p.id}" aria-label="Remove payment of ${dec(p.amount_cents)}">remove</button></td></tr>`).join("")}
+      </tbody></table></div>` : ""}
+    <form class="grid" id="pay" style="margin-top:8px">
+      ${field("paid_on", "Date", today(), "date")}
+      ${field("amount", "Amount", i.balance_cents > 0 ? dec(i.balance_cents) : "", "number")}
+      ${field("method", "Method", "")}
+      ${field("reference", "Reference", "")}
+      <div class="actions wide"><button class="btn" type="submit">Record payment</button></div>
+    </form>
+
+    <h2>History</h2>
+    <ul class="history">${d.history.map(h => `<li>${esc(h.at)} · <strong>${esc(h.actor)}</strong> ${esc(h.action)}
+      ${h.detail ? `<br><code>${esc(h.detail)}</code>` : ""}</li>`).join("")}</ul>`;
+
+  $("#close").onclick = () => { state.id = null; aside.hidden = true; $("#main").classList.remove("open"); render(); };
+  $("#edit").onsubmit = e => {
+    e.preventDefault();
+    write(`/api/invoices/${i.id}`, { fields: Object.fromEntries(new FormData(e.target)) }, "Saved");
+  };
+  $("#pay").onsubmit = e => {
+    e.preventDefault();
+    write(`/api/invoices/${i.id}/payments`, Object.fromEntries(new FormData(e.target)), "Payment recorded");
+  };
+  aside.querySelectorAll("[data-status]").forEach(b => b.onclick = () =>
+    write(`/api/invoices/${i.id}/status`, { status: b.dataset.status }, "Status changed"));
+  aside.querySelectorAll("[data-del-payment]").forEach(b => b.onclick = () => {
+    if (confirm("Remove this payment? It stays in the history log."))
+      write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Payment removed");
+  });
+}
+
+// ---------- events ----------
+
+document.querySelector("nav").addEventListener("click", e => {
+  const b = e.target.closest("button[data-tab]");
+  if (b) { state.tab = localStorage.tab = b.dataset.tab; render(); }
+});
+$("#view").addEventListener("click", e => {
+  const row = e.target.closest("[data-id]");
+  if (row) openInvoice(Number(row.dataset.id));
+});
+$("#view").addEventListener("change", e => {
+  if (e.target.id === "open-only") { state.openOnly = e.target.checked; render(); }
+});
+render();
+</script>
+</body>
+</html>

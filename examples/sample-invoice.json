@@ -1,0 +1,16 @@
+{
+  "kind": "payable",
+  "party": "Acme Supplies Ltd",
+  "number": "INV-1042",
+  "issue_date": "2026-11-28",
+  "due_date": "2026-12-28",
+  "currency": "USD",
+  "subtotal": "1200.00",
+  "tax": "216.00",
+  "total": "1416.00",
+  "notes": "PO 7781",
+  "lines": [
+    {"description": "Steel brackets", "quantity": "100", "unit_price": "10.00", "amount": "1000.00"},
+    {"description": "Delivery", "quantity": "1", "unit_price": "200.00", "amount": "200.00"}
+  ]
+}

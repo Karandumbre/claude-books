@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Local dashboard for the bookkeeper: review, correct, approve, record payments, see reports.
+
+  python3 scripts/dashboard.py [--db books/books.db] [--port 8787]
+
+Listens on 127.0.0.1 only. There is no login, so do not expose it to a network as is.
+"""
+import argparse
+import json
+import mimetypes
+import re
+import sqlite3
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+import books
+
+PAGE = Path(__file__).with_name("dashboard.html")
+
+
+class Handler(BaseHTTPRequestHandler):
+    db = None  # set by make_server
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, code, body, ctype="application/json; charset=utf-8"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def local_host(self):
+        # Refuse requests addressed to any other host name (DNS rebinding).
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        return host in ("127.0.0.1", "localhost", "[::1]")
+
+    def handle_route(self, fn):
+        if not self.local_host():
+            return self.send(403, {"error": "local access only"})
+        try:
+            with closing(books.connect(self.db)) as conn:
+                fn(conn)
+        except ValueError as e:
+            self.send(400, {"error": str(e)})
+        except LookupError as e:
+            self.send(404, {"error": str(e)})
+        except sqlite3.Error as e:
+            self.send(500, {"error": f"database: {e}"})
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        path = url.path
+
+        def route(conn):
+            if path == "/":
+                return self.send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            if path == "/api/invoices":
+                return self.send(200, books.list_invoices(conn, q.get("status"), q.get("kind"), q.get("open") == "1"))
+            if m := re.fullmatch(r"/api/invoices/(\d+)", path):
+                return self.send(200, books.get_invoice(conn, int(m[1])))
+            if path == "/api/summary":
+                return self.send(200, books.summary(conn))
+            if path == "/api/activity":
+                return self.send(200, books.recent_activity(conn))
+            if path.startswith("/files/"):
+                return self.send_file(unquote(path[len("/files/"):]))
+            self.send(404, {"error": "not found"})
+
+        self.handle_route(route)
+
+    def send_file(self, name):
+        root = books.files_dir(self.db)
+        target = (root / name).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            return self.send(404, {"error": "file not found"})
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send(200, target.read_bytes(), ctype)
+
+    def do_POST(self):
+        # A JSON content type forces a CORS preflight, so other websites cannot post here.
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self.send(415, {"error": "send application/json"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except json.JSONDecodeError:
+            return self.send(400, {"error": "invalid JSON"})
+        path = urlparse(self.path).path
+        actor = str(body.get("actor") or "").strip()
+
+        def route(conn):
+            if actor.lower() == "claude":
+                raise ValueError("enter your own name: 'claude' is reserved for the assistant")
+            if m := re.fullmatch(r"/api/invoices/(\d+)", path):
+                books.update_invoice(conn, int(m[1]), body.get("fields") or {}, actor)
+                return self.send(200, books.get_invoice(conn, int(m[1])))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/status", path):
+                books.set_status(conn, int(m[1]), body.get("status"), actor)
+                return self.send(200, books.get_invoice(conn, int(m[1])))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/payments", path):
+                books.add_payment(conn, int(m[1]), body.get("amount"), body.get("paid_on"),
+                                  body.get("method"), body.get("reference"), actor)
+                return self.send(200, books.get_invoice(conn, int(m[1])))
+            if m := re.fullmatch(r"/api/payments/(\d+)/delete", path):
+                row = books.delete_payment(conn, int(m[1]), actor)
+                return self.send(200, books.get_invoice(conn, row["id"]))
+            self.send(404, {"error": "not found"})
+
+        self.handle_route(route)
+
+
+def make_server(db, port=8787):
+    books.connect(db).close()  # create the database and invoices/ folder if missing
+    handler = type("BoundHandler", (Handler,), {"db": Path(db)})
+    return ThreadingHTTPServer(("127.0.0.1", port), handler)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="claude-books dashboard")
+    ap.add_argument("--db", help="database file (default $BOOKS_DB or books/books.db)")
+    ap.add_argument("--port", type=int, default=8787)
+    a = ap.parse_args()
+    db = books.db_path(a.db)
+    server = make_server(db, a.port)
+    print(f"claude-books dashboard: http://127.0.0.1:{server.server_port}  (database: {db.resolve()})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
