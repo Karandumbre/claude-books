@@ -37,6 +37,7 @@ Then open http://127.0.0.1:8787.
 | File | What it is |
 | --- | --- |
 | `SKILL.md` | Instructions Claude follows: setup, reading invoices, tax rules, what it must never do. |
+| `reference/` | Extra instructions Claude reads only when needed: `india.md` (GST, returns, IRN), `tax-returns.md`, `ledger.md`. Country-specific steps go here, not in `SKILL.md`. |
 | `schema.sql` | SQLite tables and views. New columns also go in `NEW_COLUMNS` in `books.py` so existing databases are updated. |
 | `scripts/books.py` | All logic and the command line Claude uses. |
 | `scripts/dashboard.py`, `dashboard.html` | The local review dashboard (no build step, no framework). |
@@ -66,6 +67,6 @@ Please keep these in every change:
 
 - Keep each pull request to one change, with a test.
 - Run `python3 -m unittest discover tests` before you push.
-- If you change what Claude does, update `SKILL.md`; if you change what users see, update `README.md`.
+- If you change what Claude does, update `SKILL.md` (or the matching file in `reference/`); if you change what users see, update `README.md`.
 
 By contributing you agree your work is released under the MIT license.

@@ -1,6 +1,6 @@
 ---
 name: claude-books
-description: Track payables and receivables in a local SQLite database. Read uploaded invoices and bills (PDF or image), extract them into the books for a bookkeeper to review, record payments, and answer questions about what is owed, overdue, aging, cash in and out, and monthly totals. Use when the user uploads or mentions an invoice or bill, asks about payables, receivables, AR/AP, aging, overdue invoices, vendors or customers owing money, or wants the bookkeeping dashboard.
+description: Bookkeeping in a local SQLite database for a bookkeeper to review. Read uploaded invoices, bills, receipts and bank statements (PDF or image), draft invoices to send, match payments, and answer questions about what is owed, overdue, aging, cash, profit and loss and the balance sheet. Prepares GST and VAT return data and Indian e-invoices. Use when the user uploads or mentions an invoice, bill, receipt or bank statement, asks about payables, receivables, AR/AP, aging, cash, P&L, balance sheet, GST, VAT, GSTR, IRN, or wants the bookkeeping dashboard.
 ---
 
 # claude-books
@@ -11,6 +11,16 @@ in a local dashboard, corrects it and approves it. Only approved invoices count 
 
 All commands below are run with Python 3.10+ from this skill's folder; `books.py` means `python3 <skill folder>/scripts/books.py`.
 There are no dependencies to install.
+
+## Reference files
+
+Read the matching file in `reference/` before that kind of work; this file covers everything else.
+
+| When | Read |
+| --- | --- |
+| The company's country is India (GST, HSN, CGST/SGST/IGST, GSTR-1/3B/2B, IRN, e-way bills) | `reference/india.md` |
+| Preparing any tax return (VAT, GST, ...) | `reference/tax-returns.md` |
+| Chart of accounts, journal entries, profit and loss, balance sheet, trial balance | `reference/ledger.md` |
 
 ## Where the books are
 
@@ -37,8 +47,8 @@ and check every invoice against what you saved, so all invoices are judged the s
 **Setting up** (right after the company profile, and whenever `books.py rules` has no entry for the company's country):
 
 1. Ask about the tax situation in plain words and save it as `tax_regime`. For example: registered for VAT/GST or not;
-   which scheme (India: regular or composition; small-business exemptions such as NL's KOR); goods or services;
-   selling to businesses, consumers or both; buying or selling abroad.
+   which scheme (small-business exemptions such as NL's KOR); goods or services; selling to businesses, consumers
+   or both; buying or selling abroad. For India, read `reference/india.md` first.
 2. Research the current rules for that country and situation online. Tax rates and invoice rules change often
    (India rebuilt its GST rates in 2025), so what you remember may be out of date. If you have a web search or fetch
    tool, you must use it before saving: confirm the rates, the invoice requirements and any e-invoicing rules on the
@@ -137,10 +147,10 @@ foreign tax was charged), save rules for that country too.
 }
 ```
 
-`tax_rate`, `code` (HSN/SAC or other item code) and `unit` (NOS, KGS, ...) per line, and `tax_split` and `place_of_supply` on the
-invoice, are optional: copy them when printed; tax returns use them.
+`tax_rate`, `code` (HSN/SAC or other item code) and `unit` (NOS, KGS, ...) per line, and `tax_split`, `place_of_supply`
+and `reverse_charge` on the invoice, are optional: copy them when printed; tax returns use them.
 
-`account` is optional: the ledger account for the amount before tax (see **The ledger**). Leave it out for
+`account` is optional: the ledger account for the amount before tax (see `reference/ledger.md`). Leave it out for
 the default (5000 Purchases and expenses on bills, 4000 Sales on invoices) unless the chart has a better one,
 such as 6200 Rent for a rent bill.
 
@@ -223,12 +233,10 @@ When the user asks you to invoice a customer:
 }
 ```
 
-   When the rules require it, also give:
-   - `"code"` on each line: the product or service code (India: HSN for goods, SAC for services).
-   - `"place_of_supply"`: India: the customer's state and code, e.g. `"Maharashtra (27)"`.
-   - `"tax_split"`: how each rate's tax is divided and named on the invoice. India: `"CGST 50, SGST 50"` when you
-     and the place of supply are in the same state, `"IGST 100"` when they are not. Each part is rounded separately.
-     Leave it out where one undivided tax is shown (most VAT countries).
+   When the rules require it, also give `"code"` and `"unit"` on each line (a product or service code and unit),
+   `"place_of_supply"`, `"tax_split"` (how each rate's tax is divided and named, e.g. India's CGST and SGST; leave
+   it out where one undivided tax is shown, as in most VAT countries), and `"reverse_charge": true` when the buyer
+   accounts for the tax. India: see `reference/india.md`.
 
    `customer` can instead be `{"name": ..., "tax_id": ..., "address": ..., "country": ...}` for someone new.
    Amounts, tax per rate and totals are calculated for you. Leave `due_date` out to use the customer's payment terms.
@@ -236,8 +244,7 @@ When the user asks you to invoice a customer:
 4. Tell the user the total and that the draft is waiting in the dashboard's Review tab. A person checks it and
    clicks **Issue**, which gives it the next number (company `invoice_prefix` and `next_invoice_no`, set in Settings
    or with `books.py company`), today's date, and locks it. You cannot issue invoices. In the prefix, `{year}` is the
-   calendar year and `{fy}` the April-to-March financial year (e.g. `SGT/{fy}/` gives `SGT/2026-27/0001`); for an
-   Indian business suggest `{fy}` and remind them to set the next number back to 1 each April.
+   calendar year and `{fy}` the April-to-March financial year (e.g. `SGT/{fy}/` gives `SGT/2026-27/0001`).
 5. To send it: `books.py render ID` writes a printable HTML file next to the invoice files. Turn it into a PDF with
    what you have (for example a headless browser's print-to-PDF), or ask the user to open
    "Print / save as PDF" in the dashboard. If you have an email tool, prepare the email with the PDF attached as a
@@ -247,32 +254,9 @@ When the user asks you to invoice a customer:
 Issued invoices cannot be edited. A mistake is fixed by voiding it in the dashboard and issuing a new one
 (credit notes are not supported yet).
 
-## E-invoicing (India: IRN and e-way bills)
-
-Some countries need an invoice registered with the tax authority before it is valid. In India, businesses
-above the turnover limit must get an IRN from the Invoice Registration Portal (IRP) for B2B invoices, exports
-and credit notes. Check the current limit and deadlines (they change) and whether this company is covered.
-
-1. Issue the invoice as usual (a person issues it). Then `books.py show ID` gives everything for the upload:
-   the invoice, lines with HSN code, unit and rate, tax per rate and per part, our company and the customer.
-2. Research the current e-invoice JSON schema (INV-01) and its validation rules on the official IRP / NIC
-   pages, and build the JSON from `show` only: document type, number and date, seller and buyer GSTIN, legal
-   name, address with PIN and state code, place of supply, each item (service or goods by HSN, quantity,
-   unit code, price, taxable value, GST rate and tax amounts) and the totals. Check your item totals add up
-   to the invoice totals. Missing details (a PIN, the customer's state code, a unit) mean asking the user,
-   and fixing the contact or a new draft, not guessing. Write it next to the database, e.g.
-   `books/e-invoices/SGT-2026-27-0001.json`, and save what you learned about the schema in the India rules.
-3. The user (or their GST software) uploads it to the IRP. Nothing here calls the portal.
-4. Save what the IRP returns: `books.py einvoice ID irn=<Irn> ack_no=<AckNo> ack_date="<AckDt>"
-   signed_qr=<SignedQRCode>`. The printed invoice must show the QR code: make a PNG of the SignedQRCode
-   text with any QR tool available (for example Python's `qrcode` package in a temporary virtual
-   environment, or `qrencode`), check it is not truncated, and add `qr_image=<file.png>`. It is stored in
-   the database and printed with the IRN and acknowledgement.
-5. E-way bill: when goods worth more than the limit are moved (check the current limit and rules), the user
-   generates it on the e-way bill portal or with the IRN. Save it with `books.py einvoice ID ewb_no=...
-   ewb_date="..." ewb_valid_until="..."`; it prints on the invoice.
-6. An IRN can be cancelled only within the portal's time limit. If the user cancels one, void the invoice
-   here too and say so; never reuse its number.
+Where invoices must be registered with the tax authority (India: IRN, see `reference/india.md`), `books.py show ID`
+gives everything for the upload file, and `books.py einvoice ID field=value ...` saves what the authority returns
+(fields: irn, ack_no, ack_date, signed_qr, qr_image, ewb_no, ewb_date, ewb_valid_until) so it prints on the invoice.
 
 ## Bank statements and matching payments
 
@@ -315,94 +299,14 @@ When the user gives you a bank statement (CSV export, PDF, MT940 or CAMT file, o
 
 Only approved invoices in the same currency can be matched.
 
-## The ledger
+## The ledger and tax returns
 
-The books keep a double-entry ledger. It is not posted by hand: the `ledger` view works it out from
-approved invoices, payments, bank lines and approved journal entries, so it always balances:
+The books keep a double-entry ledger worked out from approved invoices, payments, bank lines and approved
+journal entries, with profit and loss, balance sheet and trial balance (`books.py report pl|bs|trial`).
+Read `reference/ledger.md` before drafting journal entries, adding accounts or reporting from it.
 
-| Source | Debit | Credit |
-| --- | --- | --- |
-| Approved bill | expense account (amount before tax), 1200 input tax | 2000 Accounts payable |
-| Approved invoice | 1100 Accounts receivable | sales account, 2100 output tax |
-| Payment | BANK-id if matched to a bank line, else 1000 Cash | (reverse of the above) |
-| Bank line, part not matched | its account, or 1900 Suspense | the bank, or the reverse |
-
-- Chart of accounts: `books.py accounts`. The system accounts (1000, 1100, 1200, 1900, 2000, 2100, 3000,
-  4000, 5000) and one `BANK-<id>` per company bank account always exist. Add accounts the business needs
-  with `books.py account 6200 name="Rent" type=expense` (types: asset, liability, equity, income, expense),
-  or rename one with `books.py account 4000 name="Omzet"`. At setup, offer a short chart that fits the
-  country and business (a shop needs stock and rent; a consultant needs travel and software); keep it small.
-- Journal entries are for what no invoice or bank line covers: opening balances, depreciation, loans,
-  owner's money, corrections. Draft one with `books.py journal entry.json`:
-  `{"date": "2026-01-01", "memo": "Opening balances", "currency": "EUR", "lines": [{"account": "BANK-1", "debit": "5000"}, {"account": "3000", "credit": "5000"}]}`.
-  It must balance. It counts only after a person approves it in the dashboard's **Ledger** tab;
-  `books.py journals` lists those waiting. Only draft one when the user asks for it or agrees to it.
-- Reports: `books.py report pl --from 2026-04-01 --to 2027-03-31` (profit and loss),
-  `books.py report bs --to 2027-03-31` (balance sheet), `books.py report trial --to ...` (trial balance),
-  and `books.py ledger --account 6200 --from ... --to ...` for the entries behind a number. Use the
-  company's financial year (April to March in India). Each currency is reported on its own: there is
-  no exchange to a base currency yet.
-- Money in 1900 Suspense is bank activity nobody has explained yet. Mention it when you report: the
-  numbers are not final until it is matched or given an account.
-- These reports help the bookkeeper and accountant; they are not filed accounts or tax returns.
-
-## Tax returns (GST, VAT)
-
-The code gives you the data; you build the return from it, because return formats change often.
-Prepare returns for the bookkeeper or accountant to check and file. Never file one yourself.
-
-1. `books.py taxreport --from 2026-11-01 --to 2026-11-30` returns every approved sale and purchase dated in
-   the period with the customer's or vendor's tax ID, country, place of supply, and taxable value and tax per
-   rate and per part (CGST, SGST, IGST, or `tax` when undivided), plus `totals` per kind, currency and rate,
-   and `items`: sales per item code (HSN/SAC), unit and rate, split by whether the customer has a tax ID.
-   A line with no `unit` needs one before an Indian HSN summary is complete: ask the user, and set units
-   on invoice drafts (`unit` per line, e.g. the GST UQC code) so the next return has them.
-   Read `notes` first and tell the user about them: invoices still waiting for review are left out, and a
-   rate of `null` means the bill's lines did not give one (fix it with `books.py update ID tax_split=...` or
-   by re-reading the bill).
-2. Research the authority's current return format before building it, preferring its own pages:
-   for India the GST portal's GSTR-1 JSON (offline tool) schema and the GSTR-3B tables; for VAT, the
-   country's return boxes. Save what you learn in the country rules (for example a `returns` key) with
-   sources, so next month uses the same mapping. Check thresholds again each time (India: when a B2C
-   inter-state invoice counts as "large").
-3. Build the file or the figures from `taxreport` only. Do not add sales or bills it does not contain.
-   Write files next to the database (for example `books/returns/GSTR1-2026-11.json`), show the user the
-   totals per table, and say what you could not place (for example a sale with no place of supply).
-4. Matching what suppliers filed (India: GSTR-2B). Read the file the user downloads from the portal, write
-   it as `[{"supplier_tax_id", "number", "date", "taxable", "tax", "total"}]`, and run
-   `books.py taxmatch 2b.json --from 2026-11-01 --to 2026-11-30 --source GSTR-2B`. Each approved bill with
-   tax gets a `GSTR-2B` check: pass when found with the same amounts, warn when missing or different, and
-   the bookkeeper sees it on the bill. Report the three lists: `not_filed` (tax on these may not be
-   claimable yet; the supplier may file it later, so it can match next month), `differs`, and
-   `not_in_books` (bills the user may have missed: ask for them).
-5. For GSTR-3B, base input tax credit on bills that matched 2B, and say which were left out and why.
-6. VAT and similar returns with numbered boxes: save the boxes once in the country rules as `return`, then
-   `books.py vatreturn --from 2026-10-01 --to 2026-12-31` gives each box's taxable amount and tax, and
-   `due_cents` (tax to pay; negative is a refund). Research the current return form first and keep it simple:
-
-   ```json
-   "return": {"name": "btw-aangifte", "lists": {"EU": ["AT", "BE", "...", "SE"]},
-     "boxes": [{"box": "1a", "label": "Sales at 21%", "include": [{"kind": "sale", "party": "domestic", "rates": [21]}]},
-               {"box": "3b", "label": "Supplies to EU countries", "include": [{"kind": "sale", "party": "foreign", "countries": "EU"}]},
-               {"box": "4a", "label": "Services from outside the EU", "include": [{"kind": "purchase", "party": "foreign", "not_countries": "EU", "reverse_charge": true, "tax": 21}]},
-               {"box": "5b", "label": "Input VAT", "include": [{"kind": "purchase", "reverse_charge": false}, {"kind": "purchase", "reverse_charge": true, "tax": 21}]}],
-     "due": {"add": ["1a", "4a"], "subtract": ["5b"]}}
-   ```
-
-   A box adds up every tax line that matches any of its filters. Filter keys: `kind` (sale, purchase),
-   `rates`, `party` (domestic, foreign: compared with the contact's country), `countries` / `not_countries`
-   (codes or a list name), `reverse_charge`, `with_tax_id`, and `tax`: `"printed"` (default), `"none"`, or a
-   rate, to work out the tax the buyer owes under reverse charge (put that box in both `add` and, for the
-   deduction, a box in `subtract`). Boxes you cannot fill from the books (corrections, import VAT paid at
-   customs) get an empty `include`; tell the user to fill them in. `set_rules` checks the structure.
-   Read `notes` and `unplaced` before you report: tax lines that fit no box, unknown rates, and documents in
-   another currency (not converted yet) are listed there, never silently dropped. Round to whole units only
-   if the form asks for it, and say which way.
-7. Mark reverse charge: set `"reverse_charge": true` when ingesting a bill or drafting an invoice where the
-   buyer accounts for the tax (EU business services, imported services, domestic reverse charge), and
-   check the contact's `country` is right: boxes depend on both.
-8. Record purchases with what the return needs: `tax_split` (e.g. `"IGST 100"` or `"CGST 50, SGST 50"`),
-   `place_of_supply`, and per line `tax_rate` and `code` when the bill shows them.
+`books.py taxreport` and `books.py vatreturn` give the data for tax returns. Read `reference/tax-returns.md`
+(and `reference/india.md` for GST) before preparing one.
 
 ## Things you must not do
 
@@ -421,7 +325,8 @@ Prepare returns for the bookkeeper or accountant to check and file. Never file o
 ## Other commands
 
 - Correct a field you extracted: `books.py update 12 total=1416.00 due_date=2026-12-28`
-  Editable: kind, party, number, issue_date, due_date, currency, subtotal, tax, total, notes, account.
+  Editable: kind, party, number, issue_date, due_date, currency, subtotal, tax, total, notes, account,
+  place_of_supply, tax_split, reverse_charge.
   This sends the invoice back to review, so the bookkeeper checks it again. Line items cannot be edited;
   if they are badly wrong, tell the user.
 - Record a payment: `books.py pay 12 --amount 500.00 --date 2026-12-09 --method "bank transfer" --reference "TX-991"`
@@ -455,9 +360,7 @@ not included (and how many there are).
   current_cents, d1_30_cents, d31_60_cents, d61_90_cents, d90_plus_cents, plus open_cents, open_invoices.
 - `monthly_billed`: month, kind, currency, invoices, billed_cents.
 - `monthly_cash`: month, kind, currency, paid_cents (receivable = money in, payable = money out).
-- `ledger`: entry_date, source (invoice, payment, bank, journal), source_id, memo, currency, account_code,
-  account_name, account_type, amount_cents (debit > 0, credit < 0). `chart`: every account.
-  Prefer `books.py report` for profit and loss, balance sheet and trial balance.
+- `ledger` and `chart`: see `reference/ledger.md`. Prefer `books.py report` for profit and loss and the balance sheet.
 - Tables: `company`, `country_rules`, `invoice_checks`, `parties` (contacts), `bank_accounts` (party_id empty = ours; status unverified, verified,
   retired), `invoices` (pay_to_account_id), `line_items`, `payments`, `audit_log` (who changed what, when, in UTC).
 
