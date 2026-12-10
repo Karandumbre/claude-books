@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS company (
   tax_regime      TEXT,            -- e.g. "GST regular, registered; sells B2B and B2C". Columns from here on
                                    -- are added to older databases by books.migrate().
   invoice_prefix  TEXT NOT NULL DEFAULT 'INV-{year}-',  -- {year} becomes the year an invoice is issued
-  next_invoice_no INTEGER NOT NULL DEFAULT 1
+  next_invoice_no INTEGER NOT NULL DEFAULT 1,
+  peppol_id       TEXT             -- Peppol participant "scheme:id", e.g. 0106:12345678 or 0192:923609016
 );
 
 -- Contacts: customers, vendors, or both.
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS parties (
   country            TEXT,
   payment_terms_days INTEGER,
   currency           TEXT,
-  notes              TEXT
+  notes              TEXT,
+  peppol_id          TEXT
 );
 
 CREATE TABLE IF NOT EXISTS invoices (

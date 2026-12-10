@@ -19,6 +19,8 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py draft invoice.json | draftlines ID lines.json (draft an invoice to send; a person issues it)
   books.py render ID   (printable HTML of an invoice you send)    books.py sent ID --to EMAIL
   books.py show ID     (one invoice with lines, tax per rate, company and customer: for e-invoice exports)
+  books.py peppol ID [--buyer-reference PO] [--delivery-date D]   (Peppol BIS 3.0 UBL XML of an issued invoice)
+  books.py ublimport FILE   (a vendor's UBL e-invoice straight into Review, no reading needed)
   books.py einvoice ID irn=... ack_no=... ack_date=... signed_qr=... qr_image=qr.png [ewb_no=... ...]
   books.py statement ACCOUNT_ID statement.json   (import bank statement lines for one of your accounts)
   books.py txns [--all]                          (unmatched lines, each with suggested invoices)
@@ -36,6 +38,7 @@ Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
 import argparse
 import base64
+import xml.etree.ElementTree as ET
 import datetime
 import html
 import json
@@ -53,10 +56,11 @@ EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
             "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account", "reverse_charge")
 ROLES = ("customer", "vendor", "both")
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
-                  "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no")
+                  "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no",
+                  "peppol_id")
 CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
-                  "payment_terms_days", "currency", "notes")
+                  "payment_terms_days", "currency", "notes", "peppol_id")
 BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
 ACCOUNT_TYPES = ("asset", "liability", "equity", "income", "expense")
 CONTROL_ACCOUNTS = ("1100", "1200", "2000", "2100")  # the ledger view posts these itself
@@ -71,14 +75,14 @@ TXN_FIELDS = ("date", "amount", "currency", "counterparty", "counterparty_iban",
 NEW_COLUMNS = {
     "parties": [("role", "TEXT NOT NULL DEFAULT 'vendor' CHECK (role IN ('customer', 'vendor', 'both'))"),
                 ("address", "TEXT"), ("country", "TEXT"), ("payment_terms_days", "INTEGER"),
-                ("currency", "TEXT"), ("notes", "TEXT")],
+                ("currency", "TEXT"), ("notes", "TEXT"), ("peppol_id", "TEXT")],
     "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
                  ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT"),
                  ("account_code", "TEXT"),
                  ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
-                ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
+                ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
     "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
     "bank_transactions": [("account_code", "TEXT")],
@@ -261,10 +265,12 @@ def upsert_party(conn, party, kind):
             raise ValueError("party: required")
         country = clean_field("country", party.get("country"))
         return conn.execute(
-            "INSERT INTO parties(name, tax_id, address, country, role) VALUES (?,?,?,?,?)",
-            (name, tax_id, str(party.get("address") or "").strip() or None, country, role)).lastrowid
+            "INSERT INTO parties(name, tax_id, address, country, role, peppol_id) VALUES (?,?,?,?,?,?)",
+            (name, tax_id, str(party.get("address") or "").strip() or None, country, role,
+             clean_field("peppol_id", party.get("peppol_id")))).lastrowid
     fill = {"tax_id": tax_id, "address": str(party.get("address") or "").strip() or None,
-            "country": clean_field("country", party.get("country"))}
+            "country": clean_field("country", party.get("country")),
+            "peppol_id": clean_field("peppol_id", party.get("peppol_id"))}
     sets = {k: v for k, v in fill.items() if v and not row[k]}
     if row["role"] not in (role, "both"):
         sets["role"] = "both"
@@ -548,6 +554,11 @@ def clean_field(key, value):
         if not 0 <= days <= 365:
             raise ValueError("payment_terms_days: between 0 and 365")
         return days
+    if key == "peppol_id":
+        v = re.sub(r"\s+", "", str(value or ""))
+        if v and not re.fullmatch(r"\d{4}:[^:]+", v):
+            raise ValueError(f"peppol_id: scheme and id like 0106:12345678 or 0192:923609016: {value!r}")
+        return v or None
     if key == "other_names":
         return "\n".join(n.strip() for n in re.split(r"[\n;]", str(value or "")) if n.strip()) or None
     v = str(value or "").strip() or None
@@ -1171,6 +1182,282 @@ def show_invoice(conn, inv_id):
     return {"invoice": i, "lines": d["lines"], "rates": doc_tax(i, rows), "company": get_company(conn),
             "party": get_contact(conn, i["party_id"])["contact"], "pay_to": d["pay_to"], "checks": d["checks"],
             "payments": d["payments"]}
+
+
+# ---------- Peppol / UBL e-invoices ----------
+UBL_NS = {"inv": "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",
+          "cac": "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
+          "cbc": "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"}
+# EU members, to tell an intra-EU supply (category K) from an export (G). Greece's VAT prefix is EL.
+EU = set("AT BE BG CY CZ DE DK EE ES FI FR GR HR HU IE IT LT LU LV MT NL PL PT RO SE SI SK".split())
+# Peppol endpoint schemes that can be derived from a VAT number; set peppol_id for anything else.
+VAT_EAS = {"NL": "9944", "BE": "9925", "DE": "9930", "FR": "9957", "IT": "9906", "ES": "9920", "AT": "9914"}
+UNIT_CODES = {"NOS": "H87", "PCS": "H87", "EA": "H87", "PIECE": "H87", "KGS": "KGM", "KG": "KGM", "HRS": "HUR",
+              "HOUR": "HUR", "HOURS": "HUR", "H": "HUR", "DAYS": "DAY", "MTR": "MTR", "M": "MTR", "LTR": "LTR", "L": "LTR"}
+EXEMPT = {"AE": ("VATEX-EU-AE", "Reverse charge"), "K": ("VATEX-EU-IC", "Intra-community supply"),
+          "G": ("VATEX-EU-G", "Export outside the EU"), "E": (None, "Exempt from VAT")}
+
+
+def peppol_endpoint(party):
+    if party.get("peppol_id"):
+        return party["peppol_id"].split(":", 1)
+    tax_id, country = party.get("tax_id") or "", party.get("country") or ""
+    if country == "NO" and re.fullmatch(r"(NO)?\d{9}(MVA)?", tax_id):
+        return "0192", re.sub(r"\D", "", tax_id)  # Norwegian organisation number
+    if country in VAT_EAS and tax_id:
+        return VAT_EAS[country], tax_id
+    raise ValueError(f"{party.get('legal_name') or party.get('name')}: no Peppol id; set peppol_id=scheme:id "
+                     "(ask the customer or your Peppol access point)")
+
+
+def split_address(text):
+    """(street, city, postcode, other lines) from a free-text address.
+    shortcut: guesses postcode and city with common European, UK and Indian patterns; add structured address
+    fields if validators start rejecting real addresses."""
+    parts = [p.strip() for p in re.split(r"[\n,]", text or "") if p.strip()]
+    for i, p in enumerate(parts):
+        m = (re.fullmatch(r"(\d{4}\s?[A-Z]{2}|\d{3}\s\d{2}|\d{4,5})\s+(.+)", p)
+             or re.fullmatch(r"(.+?)\s+([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}|\d{6})", p))
+        if m:
+            pc, city = (m[1], m[2]) if m[1][0].isdigit() and not m[2][-1].isdigit() else (m[2], m[1])
+            return parts[0] if i else None, city, pc, parts[1:i]
+    return (parts[0] if parts else None), (parts[-1] if len(parts) > 1 else None), None, parts[1:-1]
+
+
+def peppol_invoice(conn, inv_id, buyer_reference=None, delivery_date=None, zero_category=None):
+    """Peppol BIS Billing 3.0 UBL XML for an invoice issued here. Returns (xml text, notes for the user)."""
+    d = show_invoice(conn, inv_id)
+    i, lines, co, cust = d["invoice"], d["lines"], d["company"], d["party"]
+    if i["kind"] != "receivable" or i["issue_state"] != "issued":
+        raise ValueError("only invoices issued here can be exported")
+    if i["tax_split"]:
+        raise ValueError("Peppol has one VAT per rate; this invoice splits its tax (for example CGST and SGST)")
+    notes, cur = [], i["currency"]
+    if not buyer_reference:
+        buyer_reference = i["number"]
+        notes.append("buyer reference set to the invoice number; pass --buyer-reference with the customer's "
+                     "PO or reference if they gave one")
+    home, there = co.get("country"), cust.get("country")
+    if not there:
+        raise ValueError("customer has no country; set it on the contact")
+
+    def category(rate):
+        if rate:
+            if i["reverse_charge"]:
+                raise ValueError("a reverse-charge invoice cannot charge VAT")
+            return "S"
+        if zero_category:
+            return zero_category
+        if i["reverse_charge"]:
+            return "AE"
+        if there != home and there in EU and home in EU and cust.get("tax_id"):
+            return "K"
+        return "G" if there != home and there not in EU else "Z"
+
+    ns_c, ns_b = "{%s}" % UBL_NS["cac"], "{%s}" % UBL_NS["cbc"]
+    for p, uri in UBL_NS.items():
+        ET.register_namespace("" if p == "inv" else p, uri)
+    root = ET.Element("{%s}Invoice" % UBL_NS["inv"])
+
+    def add(parent, tag, text=None, **attrs):
+        el = ET.SubElement(parent, (ns_b if tag.startswith("b:") else ns_c) + tag[2:], attrs)
+        if text is not None:
+            el.text = str(text)
+        return el
+    money = lambda c: f"{Decimal(c) / 100:.2f}"
+    amt = lambda parent, tag, c: add(parent, tag, money(c), currencyID=cur)
+
+    add(root, "b:CustomizationID", "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0")
+    add(root, "b:ProfileID", "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0")
+    add(root, "b:ID", i["number"])
+    add(root, "b:IssueDate", i["issue_date"])
+    if i["due_date"]:
+        add(root, "b:DueDate", i["due_date"])
+    add(root, "b:InvoiceTypeCode", "380")
+    if i["notes"]:
+        add(root, "b:Note", i["notes"])
+    add(root, "b:DocumentCurrencyCode", cur)
+    add(root, "b:BuyerReference", buyer_reference)
+
+    def party(tag, p, name):
+        scheme, eid = peppol_endpoint(p)
+        el = add(add(root, tag), "c:Party")
+        add(el, "b:EndpointID", eid, schemeID=scheme)
+        add(add(el, "c:PartyName"), "b:Name", name)
+        street, city, pc, other = split_address(p.get("address"))
+        a = add(el, "c:PostalAddress")
+        if street:
+            add(a, "b:StreetName", street)
+        if other:
+            add(a, "b:AdditionalStreetName", ", ".join(other))
+        if city:
+            add(a, "b:CityName", city)
+        if pc:
+            add(a, "b:PostalZone", pc)
+        add(add(a, "c:Country"), "b:IdentificationCode", p.get("country"))
+        if p.get("tax_id"):
+            ts = add(el, "c:PartyTaxScheme")
+            add(ts, "b:CompanyID", p["tax_id"])
+            add(add(ts, "c:TaxScheme"), "b:ID", "VAT")
+        le = add(el, "c:PartyLegalEntity")
+        add(le, "b:RegistrationName", name)
+        if p.get("registration_no"):  # Peppol's Dutch rules want a KvK number marked as one
+            kvk = p.get("country") == "NL" and re.fullmatch(r"\d{8}", p["registration_no"])
+            add(le, "b:CompanyID", p["registration_no"], **({"schemeID": "0106"} if kvk else {}))
+        if p.get("email"):
+            add(add(el, "c:Contact"), "b:ElectronicMail", p["email"])
+    party("c:AccountingSupplierParty", co, co["legal_name"])
+    party("c:AccountingCustomerParty", cust, cust["name"])
+
+    groups = {r["rate"]: r for r in d["rates"]}
+    cats = {rate: category(rate) for rate in groups}
+    if "K" in cats.values() or "G" in cats.values():
+        dl = add(root, "c:Delivery")
+        add(dl, "b:ActualDeliveryDate", delivery_date or i["issue_date"])
+        if not delivery_date:
+            notes.append("delivery date set to the issue date; pass --delivery-date if the goods or service were delivered on another day")
+        add(add(add(add(dl, "c:DeliveryLocation"), "c:Address"), "c:Country"), "b:IdentificationCode", there)
+    bank = d["pay_to"] or our_bank_account(conn, cur)
+    if bank and (bank.get("iban") or bank.get("account_number")):
+        pm = add(root, "c:PaymentMeans")
+        add(pm, "b:PaymentMeansCode", "58" if bank.get("iban") else "30")
+        add(pm, "b:PaymentID", i["number"])
+        acct = add(pm, "c:PayeeFinancialAccount")
+        add(acct, "b:ID", re.sub(r"\s+", "", bank.get("iban") or bank["account_number"]))
+        if bank.get("account_holder"):
+            add(acct, "b:Name", bank["account_holder"])
+        if bank.get("bic"):
+            add(add(acct, "c:FinancialInstitutionBranch"), "b:ID", bank["bic"])
+    else:
+        notes.append("no verified bank account of ours to print, so no payment details are in the file")
+    tt = add(root, "c:TaxTotal")
+    amt(tt, "b:TaxAmount", i["tax_cents"])
+
+    def tax_cat(parent, tag, rate):
+        c = cats[rate]
+        el = add(parent, tag)
+        add(el, "b:ID", c)
+        if c != "O":  # "not subject to VAT" carries no rate
+            add(el, "b:Percent", f"{Decimal(str(rate)).normalize():f}" if c == "S" else "0")
+        if tag == "c:TaxCategory" and c in EXEMPT:
+            code, reason = EXEMPT[c]
+            if code:
+                add(el, "b:TaxExemptionReasonCode", code)
+            add(el, "b:TaxExemptionReason", reason)
+        add(add(el, "c:TaxScheme"), "b:ID", "VAT")
+    for rate, g in groups.items():
+        st = add(tt, "c:TaxSubtotal")
+        amt(st, "b:TaxableAmount", g["taxable_cents"])
+        amt(st, "b:TaxAmount", g["tax_cents"])
+        tax_cat(st, "c:TaxCategory", rate)
+    paid = sum(p["amount_cents"] for p in d["payments"])
+    mt = add(root, "c:LegalMonetaryTotal")
+    amt(mt, "b:LineExtensionAmount", i["subtotal_cents"])
+    amt(mt, "b:TaxExclusiveAmount", i["subtotal_cents"])
+    amt(mt, "b:TaxInclusiveAmount", i["total_cents"])
+    if paid:
+        amt(mt, "b:PrepaidAmount", paid)
+    amt(mt, "b:PayableAmount", i["total_cents"] - paid)
+    for n, l in enumerate(lines, 1):
+        qty, price = Decimal(str(l["quantity"])), l["unit_price_cents"]
+        if price < 0:  # Peppol prices cannot be negative: a discount is a negative quantity instead
+            qty, price = -qty, -price
+        il = add(root, "c:InvoiceLine")
+        add(il, "b:ID", n)
+        unit = (l["unit"] or "").upper()
+        add(il, "b:InvoicedQuantity", f"{qty.normalize():f}", unitCode=UNIT_CODES.get(unit, unit if re.fullmatch(r"[A-Z0-9]{2,3}", unit) else "C62"))
+        amt(il, "b:LineExtensionAmount", l["amount_cents"])
+        item = add(il, "c:Item")
+        add(item, "b:Name", l["description"][:200])
+        if l["item_code"]:
+            add(add(item, "c:CommodityClassification"), "b:ItemClassificationCode", l["item_code"], listID="HS")
+        tax_cat(item, "c:ClassifiedTaxCategory", l["tax_rate"] or 0)
+        amt(add(il, "c:Price"), "b:PriceAmount", price)
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n", notes
+
+
+def parse_ubl(data, file_name):
+    """Turn a UBL invoice (Peppol BIS 3.0 and most other UBL 2.1) into ingest JSON. No model needed."""
+    if len(data) > 5_000_000 or b"<!DOCTYPE" in data[:2000] or b"<!ENTITY" in data:
+        raise ValueError("not a UBL invoice file (too large, or has a DOCTYPE)")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise ValueError(f"not valid XML: {e}")
+    if root.tag.endswith("}CreditNote"):
+        raise ValueError("this is a credit note; credit notes are not supported yet")
+    if root.tag != "{%s}Invoice" % UBL_NS["inv"]:
+        raise ValueError("not a UBL Invoice")
+    t = lambda el, path: (el.findtext(path, namespaces=UBL_NS) or "").strip() if el is not None else ""
+    cur = t(root, "cbc:DocumentCurrencyCode")
+
+    def party(path):
+        p = root.find(path + "/cac:Party", UBL_NS)
+        if p is None:
+            return {}
+        a = p.find("cac:PostalAddress", UBL_NS)
+        vat = next((t(ts, "cbc:CompanyID") for ts in p.findall("cac:PartyTaxScheme", UBL_NS)
+                    if t(ts, "cac:TaxScheme/cbc:ID") == "VAT"), "") or t(p, "cac:PartyTaxScheme/cbc:CompanyID")
+        ep = p.find("cbc:EndpointID", UBL_NS)
+        out = {"name": t(p, "cac:PartyLegalEntity/cbc:RegistrationName") or t(p, "cac:PartyName/cbc:Name"),
+               "tax_id": vat or None, "country": t(a, "cac:Country/cbc:IdentificationCode") or None,
+               "address": ", ".join(x for x in [t(a, "cbc:StreetName"), t(a, "cbc:AdditionalStreetName"),
+                                               t(a, "cac:AddressLine/cbc:Line"),
+                                               " ".join(x for x in [t(a, "cbc:PostalZone"), t(a, "cbc:CityName")] if x),
+                                               t(a, "cbc:CountrySubentity")] if x) or None}
+        if ep is not None and re.fullmatch(r"\d{4}", ep.get("schemeID", "")) and (ep.text or "").strip():
+            out["peppol_id"] = f"{ep.get('schemeID')}:{ep.text.strip()}"
+        return {k: v for k, v in out.items() if v}
+    seller, buyer = party("cac:AccountingSupplierParty"), party("cac:AccountingCustomerParty")
+    acct = root.find("cac:PaymentMeans/cac:PayeeFinancialAccount", UBL_NS)
+    if acct is not None and t(acct, "cbc:ID"):
+        no = re.sub(r"\s+", "", t(acct, "cbc:ID"))
+        seller["bank"] = {k: v for k, v in {
+            "iban" if re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", no) else "account_number": no,
+            "bic": t(acct, "cac:FinancialInstitutionBranch/cbc:ID"), "account_holder": t(acct, "cbc:Name")}.items() if v}
+    total = root.find("cac:LegalMonetaryTotal", UBL_NS)
+    tax = next((tt for tt in root.findall("cac:TaxTotal", UBL_NS)
+                if tt.find("cbc:TaxAmount", UBL_NS) is not None and tt.find("cbc:TaxAmount", UBL_NS).get("currencyID") == cur), None)
+    lines = []
+    for il in root.findall("cac:InvoiceLine", UBL_NS):
+        price = t(il, "cac:Price/cbc:PriceAmount")
+        base = t(il, "cac:Price/cbc:BaseQuantity") or "1"
+        try:
+            unit_price = Decimal(price) / Decimal(base) if price else None
+        except (InvalidOperation, ZeroDivisionError):
+            unit_price = None
+        q = il.find("cbc:InvoicedQuantity", UBL_NS)
+        lines.append({k: v for k, v in {
+            "description": t(il, "cac:Item/cbc:Name") or t(il, "cac:Item/cbc:Description") or f"Line {t(il, 'cbc:ID')}",
+            "quantity": t(il, "cbc:InvoicedQuantity"),
+            "unit_price": f"{unit_price.normalize():f}" if unit_price is not None and unit_price == unit_price.quantize(Decimal("0.01")) else None,
+            "amount": t(il, "cbc:LineExtensionAmount"),
+            "tax_rate": t(il, "cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"),
+            "code": t(il, "cac:Item/cac:CommodityClassification/cbc:ItemClassificationCode") or None,
+            "unit": q.get("unitCode") if q is not None else None}.items() if v not in (None, "")})
+    for ac in root.findall("cac:AllowanceCharge", UBL_NS):  # document-level discounts and charges become lines
+        charge = t(ac, "cbc:ChargeIndicator") == "true"
+        amount = Decimal(t(ac, "cbc:Amount") or "0")
+        lines.append({"description": t(ac, "cbc:AllowanceChargeReason") or ("Charge" if charge else "Discount"),
+                      "amount": f"{amount if charge else -amount:f}",
+                      "tax_rate": t(ac, "cac:TaxCategory/cbc:Percent")})
+    notes = [n.text.strip() for n in root.findall("cbc:Note", UBL_NS) if (n.text or "").strip()]
+    for label, path in (("Buyer reference", "cbc:BuyerReference"), ("Order", "cac:OrderReference/cbc:ID"),
+                        ("Payment terms", "cac:PaymentTerms/cbc:Note")):
+        if t(root, path):
+            notes.append(f"{label}: {t(root, path)}")
+    payable, inclusive = t(total, "cbc:PayableAmount"), t(total, "cbc:TaxInclusiveAmount")
+    if payable and inclusive and Decimal(payable) != Decimal(inclusive):
+        notes.append(f"Amount due on the e-invoice is {payable} {cur} (prepaid or rounding)")
+    notes.append(f"Imported from the UBL e-invoice {file_name}, not read by a model.")
+    reverse = any(t(st, "cac:TaxCategory/cbc:ID") == "AE" for st in (tax.findall("cac:TaxSubtotal", UBL_NS) if tax is not None else []))
+    return {k: v for k, v in {
+        "seller": seller, "buyer": buyer, "number": t(root, "cbc:ID"), "issue_date": t(root, "cbc:IssueDate"),
+        "due_date": t(root, "cbc:DueDate") or t(root, "cac:PaymentMeans/cbc:PaymentDueDate") or None,
+        "currency": cur or None, "subtotal": t(total, "cbc:TaxExclusiveAmount") or None,
+        "tax": t(tax, "cbc:TaxAmount") or None, "total": inclusive or payable or None,
+        "lines": lines, "reverse_charge": reverse, "notes": "\n".join(notes)}.items() if v not in (None, "")}
 
 
 # ---------- bank statements ----------
@@ -1907,6 +2194,9 @@ def main(argv=None):
     p = sub.add_parser("draftlines"); p.add_argument("id", type=int); p.add_argument("file", help="JSON list, or -")
     p = sub.add_parser("render"); p.add_argument("id", type=int)
     p = sub.add_parser("show"); p.add_argument("id", type=int)
+    p = sub.add_parser("peppol"); p.add_argument("id", type=int); p.add_argument("--buyer-reference")
+    p.add_argument("--delivery-date"); p.add_argument("--zero-category", choices=["Z", "E", "K", "G", "AE", "O"])
+    p = sub.add_parser("ublimport"); p.add_argument("file", help="UBL invoice XML from a vendor")
     p = sub.add_parser("einvoice"); p.add_argument("id", type=int); p.add_argument("changes", nargs="+", help="field=value")
     p = sub.add_parser("sent"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
     p = sub.add_parser("statement"); p.add_argument("account", type=int, help="id of your bank account")
@@ -1999,6 +2289,23 @@ def main(argv=None):
                 path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
                 path.write_text(render_invoice(conn, a.id))
                 out = {"file": str(path)}
+            elif a.cmd == "peppol":
+                xml, notes = peppol_invoice(conn, a.id, a.buyer_reference, to_date(a.delivery_date, "--delivery-date"),
+                                            a.zero_category)
+                path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", get_row(conn, a.id)["number"]) + ".xml")
+                path.write_text(xml)
+                out = {"file": str(path), "notes": notes}
+            elif a.cmd == "ublimport":
+                src = Path(a.file)
+                data = src.read_bytes()
+                parsed = parse_ubl(data, src.name)
+                dest = files_dir(db) / src.name
+                if dest.exists() and dest.read_bytes() != data:
+                    dest = dest.with_name(f"{dest.stem}-{datetime.datetime.now():%Y%m%d%H%M%S}{dest.suffix}")
+                if not dest.exists():
+                    dest.write_bytes(data)
+                parsed["source_file"] = dest.name
+                out = ingest(conn, parsed, a.actor)
             elif a.cmd == "show":
                 out = show_invoice(conn, a.id)
             elif a.cmd == "einvoice":

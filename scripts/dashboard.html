@@ -291,6 +291,7 @@ const tabs = {
           value="${esc(c.tax_regime)}" placeholder="e.g. GST registered, regular scheme; sells to businesses and consumers"></label>
         ${f("invoice_prefix", "Invoice number prefix ({year} = year, {fy} = financial year like 2026-27)")}
         ${f("next_invoice_no", "Next invoice number", "number")}
+        ${f("peppol_id", "Peppol ID (scheme:id, e.g. 0106:12345678)", "text", "wide")}
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
       ${c.legal_name ? bankSection(accounts, null) : ""}</div>
@@ -741,6 +742,7 @@ function renderContact(d) {
       ${f("tax_id", "VAT number / tax ID")}
       ${f("country", "Country (2 letters)")}${f("currency", "Currency")}
       ${f("payment_terms_days", "Payment terms (days)", "number")}${f("email", "Email", "email")}
+      ${f("peppol_id", "Peppol ID (scheme:id)", "text", "wide")}
       <label class="wide">Address<textarea name="address">${esc(c.address)}</textarea></label>
       <label class="wide">Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
       <div class="actions wide"><button class="btn primary" type="submit">${c.id ? "Save changes" : "Add contact"}</button></div>

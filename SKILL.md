@@ -175,6 +175,11 @@ Rules for extraction:
   if it really is printed that way, leave `bank` out, say so in `notes`, and tell the user, because a wrong
   IBAN on an invoice can be a typo or fraud.
 
+**UBL / Peppol e-invoices:** if the user gives you an XML e-invoice (UBL, Peppol BIS), do not read it yourself:
+`books.py ublimport FILE` copies it into the invoices folder and saves it for review exactly as the file says.
+Then report it like any other invoice and add tax checks with `books.py taxcheck` if the rules call for them.
+Credit notes are refused (not supported yet).
+
 When `ingest` refuses an invoice it lists every problem. Fix the ones that are your extraction
 mistakes and run it again. If it says `duplicate`, do not change the number to get around it:
 tell the user it is already in the books and give the existing id.
@@ -257,6 +262,16 @@ Issued invoices cannot be edited. A mistake is fixed by voiding it in the dashbo
 Where invoices must be registered with the tax authority (India: IRN, see `reference/india.md`), `books.py show ID`
 gives everything for the upload file, and `books.py einvoice ID field=value ...` saves what the authority returns
 (fields: irn, ack_no, ack_date, signed_qr, qr_image, ewb_no, ewb_date, ewb_valid_until) so it prints on the invoice.
+
+**Peppol (Europe and elsewhere):** `books.py peppol ID [--buyer-reference PO] [--delivery-date YYYY-MM-DD]` writes
+a Peppol BIS Billing 3.0 UBL XML file of an issued invoice next to the invoice files. It needs a Peppol ID for us and
+the customer (`peppol_id=scheme:id` on the company and the contact, e.g. `0106:12345678` for a Dutch KvK number);
+for some countries it falls back to the VAT number. Ask the customer for their PO or reference and pass it as
+`--buyer-reference`. Zero-rated lines are marked as intra-EU (K), export (G), reverse charge (AE) or zero-rated (Z)
+from the countries and the reverse-charge flag; pass `--zero-category E` for an exempt supply. Read the `notes` it
+returns to the user. The user sends the file through their Peppol access point (or software); nothing here sends it.
+Some countries add rules on top of Peppol (the Netherlands needs a KvK number as `registration_no`): check the
+current rules before the first export for a country.
 
 ## Bank statements and matching payments
 

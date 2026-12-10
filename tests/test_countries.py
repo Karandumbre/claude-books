@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,6 +66,108 @@ class CountryTest(unittest.TestCase):
 
     def rates(self):
         return [r["rate"] for r in books.get_rules(self.conn, self.country)["rules"]["rates"]]
+
+
+class PeppolTest(CountryTest):
+    """Peppol BIS 3.0 export of invoices issued here, and import of vendors' UBL invoices."""
+    country = "NL"
+    BLUE = {"name": "Blue Fern BV", "tax_id": "NL001234567B01", "country": "NL", "address": "Stationsplein 1, 3511 ED Utrecht"}
+
+    def export(self, customer, lines, **extra):
+        inv = self.issued(customer, lines, **extra)
+        xml, notes = books.peppol_invoice(self.conn, inv["id"])
+        return inv, ET.fromstring(xml), xml, notes
+
+    def test_export_and_import_round_trip(self):
+        books.set_company(self.conn, {"address": "Keizersgracht 100, 1015 CX Amsterdam"}, "Karan")
+        acct = books.add_bank_account(self.conn, None, {"iban": "NL91ABNA0417164300", "bic": "ABNANL2A"}, "Karan")
+        books.set_bank_status(self.conn, acct["id"], "verified", "Karan", note="our own account")
+        inv, root, xml, _ = self.export(self.BLUE, [
+            {"description": "Consulting", "quantity": "10", "unit_price": "95.00", "tax_rate": "21", "unit": "HRS"},
+            {"description": "Books", "quantity": "3", "unit_price": "12.50", "tax_rate": "9"},
+            {"description": "Discount", "unit_price": "-20.00", "tax_rate": "21"}])
+        t = lambda path: root.findtext(path, namespaces=books.UBL_NS)
+        self.assertEqual((t("cbc:ID"), t("cbc:DocumentCurrencyCode")), (inv["number"], "EUR"))
+        self.assertEqual(root.find("cac:AccountingCustomerParty/cac:Party/cbc:EndpointID", books.UBL_NS).get("schemeID"), "9944")
+        self.assertEqual(t("cac:AccountingSupplierParty/cac:Party/cac:PostalAddress/cbc:PostalZone"), "1015 CX")
+        self.assertEqual([(s.findtext("cac:TaxCategory/cbc:ID", namespaces=books.UBL_NS), s.findtext("cbc:TaxAmount", namespaces=books.UBL_NS))
+                          for s in root.findall("cac:TaxTotal/cac:TaxSubtotal", books.UBL_NS)], [("S", "3.38"), ("S", "195.30")])
+        self.assertEqual(t("cac:LegalMonetaryTotal/cbc:PayableAmount"), "1166.18")
+        discount = root.findall("cac:InvoiceLine", books.UBL_NS)[2]
+        self.assertEqual((discount.findtext("cbc:InvoicedQuantity", namespaces=books.UBL_NS),
+                          discount.findtext("cac:Price/cbc:PriceAmount", namespaces=books.UBL_NS)), ("-1", "20.00"))
+        self.assertEqual(root.find("cac:InvoiceLine/cbc:InvoicedQuantity", books.UBL_NS).get("unitCode"), "HUR")
+
+        # Blue Fern's books receive it as a bill, without anyone reading a PDF.
+        with tempfile.TemporaryDirectory() as other:
+            conn = books.connect(Path(other) / "books.db")
+            books.set_company(conn, {"legal_name": "Blue Fern BV", "tax_id": "NL001234567B01", "country": "NL",
+                                     "base_currency": "EUR"}, "Karan")
+            bill = books.ingest(conn, books.parse_ubl(xml.encode(), "inv.xml"))
+            self.assertEqual((bill["kind"], bill["status"], bill["party"], bill["total_cents"], bill["tax_cents"]),
+                             ("payable", "needs_review", self.company["legal_name"], 116618, 19868))
+            self.assertNotIn("do not add up", bill["flags"])  # only "new vendor" and "no rules yet" notes
+            d = books.get_invoice(conn, bill["id"])
+            self.assertEqual([l["amount_cents"] for l in d["lines"]], [95000, 3750, -2000])
+            self.assertEqual(d["pay_to"]["iban"], "NL91ABNA0417164300")
+            self.assertEqual(books.get_contact(conn, bill["party_id"])["contact"]["peppol_id"], "9944:" + self.company["tax_id"])
+            conn.close()
+
+    def test_zero_rate_categories(self):
+        _, root, _, notes = self.export({"name": "Lyon Bois SARL", "tax_id": "FR40303265045", "country": "FR"},
+                                        [{"description": "Oak panels", "unit_price": "400.00", "tax_rate": "0"}])
+        cat = lambda r: r.findtext("cac:TaxTotal/cac:TaxSubtotal/cac:TaxCategory/cbc:ID", namespaces=books.UBL_NS)
+        self.assertEqual(cat(root), "K")
+        self.assertEqual(root.findtext("cac:Delivery/cac:DeliveryLocation/cac:Address/cac:Country/cbc:IdentificationCode",
+                                       namespaces=books.UBL_NS), "FR")
+        self.assertTrue(any("delivery date" in n for n in notes))
+        _, root, _, _ = self.export({"name": "Fjord Data AS", "tax_id": "NO923609016MVA", "country": "NO"},
+                                    [{"description": "Hosting", "unit_price": "400.00", "tax_rate": "0"}])
+        self.assertEqual(cat(root), "G")
+        ep = root.find("cac:AccountingCustomerParty/cac:Party/cbc:EndpointID", books.UBL_NS)
+        self.assertEqual((ep.get("schemeID"), ep.text), ("0192", "923609016"))
+        _, root, _, _ = self.export({"name": "Oslo Cloud AS", "tax_id": "NO987654325MVA", "country": "NO"},
+                                    [{"description": "Support", "unit_price": "100.00", "tax_rate": "0"}], reverse_charge=True)
+        self.assertEqual(cat(root), "AE")
+
+    def test_refusals(self):
+        draft = self.draft(self.BLUE, [{"description": "X", "unit_price": "1.00"}])
+        with self.assertRaisesRegex(ValueError, "only invoices issued here"):
+            books.peppol_invoice(self.conn, draft["id"])
+        inv = self.issued({"name": "Acme Inc", "country": "US"}, [{"description": "X", "unit_price": "1.00"}])
+        with self.assertRaisesRegex(ValueError, "no Peppol id"):
+            books.peppol_invoice(self.conn, inv["id"])
+        with self.assertRaisesRegex(ValueError, "peppol_id: scheme and id"):
+            books.save_contact(self.conn, inv["party_id"], {"peppol_id": "acme"}, "Karan")
+        with self.assertRaisesRegex(ValueError, "DOCTYPE"):
+            books.parse_ubl(b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x/>', "x.xml")
+        with self.assertRaisesRegex(ValueError, "credit note"):
+            books.parse_ubl(b'<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"/>', "c.xml")
+
+    def test_import_turns_document_discounts_into_lines(self):
+        xml = f"""<Invoice xmlns="{books.UBL_NS['inv']}" xmlns:cac="{books.UBL_NS['cac']}" xmlns:cbc="{books.UBL_NS['cbc']}">
+          <cbc:ID>KA-9</cbc:ID><cbc:IssueDate>2026-11-20</cbc:IssueDate><cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode>
+          <cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID="0106">11223344</cbc:EndpointID>
+            <cac:PartyTaxScheme><cbc:CompanyID>NL112233442B01</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+            <cac:PartyLegalEntity><cbc:RegistrationName>Kantoorhuis Amstel B.V.</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+          <cac:AccountingCustomerParty><cac:Party><cac:PartyTaxScheme><cbc:CompanyID>{self.company['tax_id']}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+            <cac:PartyLegalEntity><cbc:RegistrationName>{self.company['legal_name']}</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>
+          <cac:AllowanceCharge><cbc:ChargeIndicator>false</cbc:ChargeIndicator><cbc:AllowanceChargeReason>Early order</cbc:AllowanceChargeReason>
+            <cbc:Amount currencyID="EUR">100.00</cbc:Amount><cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>21</cbc:Percent></cac:TaxCategory></cac:AllowanceCharge>
+          <cac:TaxTotal><cbc:TaxAmount currencyID="EUR">189.00</cbc:TaxAmount></cac:TaxTotal>
+          <cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="EUR">1000.00</cbc:LineExtensionAmount>
+            <cbc:TaxExclusiveAmount currencyID="EUR">900.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID="EUR">1089.00</cbc:TaxInclusiveAmount>
+            <cbc:PayableAmount currencyID="EUR">1089.00</cbc:PayableAmount></cac:LegalMonetaryTotal>
+          <cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode="H87">4</cbc:InvoicedQuantity>
+            <cbc:LineExtensionAmount currencyID="EUR">1000.00</cbc:LineExtensionAmount>
+            <cac:Item><cbc:Name>Desk</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>21</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item>
+            <cac:Price><cbc:PriceAmount currencyID="EUR">250.00</cbc:PriceAmount></cac:Price></cac:InvoiceLine></Invoice>"""
+        bill = books.ingest(self.conn, books.parse_ubl(xml.encode(), "ka-9.xml"))
+        self.assertEqual((bill["kind"], bill["subtotal_cents"], bill["total_cents"], bill["flags"]), ("payable", 90000, 108900, ""))
+        lines = books.get_invoice(self.conn, bill["id"])["lines"]
+        self.assertEqual([(l["description"], l["amount_cents"], l["unit"]) for l in lines],
+                         [("Desk", 100000, "H87"), ("Early order", -10000, None)])
+        self.assertEqual(books.get_contact(self.conn, bill["party_id"])["contact"]["peppol_id"], "0106:11223344")
 
 
 class IndiaTest(CountryTest):
