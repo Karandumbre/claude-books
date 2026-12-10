@@ -200,6 +200,10 @@ def detect_side(conn, data):
         raise ValueError("kind: must be 'payable' or 'receivable'")
     seller, buyer = data.get("seller") or {}, data.get("buyer") or {}
     company = get_company(conn)
+    if data.get("receipt"):  # a till slip or receipt for something we bought; usually names no buyer
+        if kind == "receivable" or (company and matches_company(company, seller)):
+            raise ValueError("receipt: the seller is your company; a receipt is for something you bought")
+        return "payable", dict(seller), "receipt"
     detected, how = None, "unconfirmed"
     if company and (seller or buyer):
         s, b = matches_company(company, seller), matches_company(company, buyer)
@@ -280,8 +284,8 @@ def ingest(conn, data, actor="claude"):
     scenario = str(data.get("tax_scenario") or "").strip() or None
     account = check(lambda: posting_account(conn, data.get("account")))
     number = str(data.get("number") or "").strip()
-    if not number:
-        errors.append("number: required")
+    if not number and not data.get("receipt"):
+        errors.append("number: required (receipts without one get a number from date and total)")
     issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date"))
     if issue_date is None and not any(e.startswith("issue_date") for e in errors):
         errors.append("issue_date: required")
@@ -292,6 +296,19 @@ def ingest(conn, data, actor="claude"):
         errors.append("total: required")
     tax = check(lambda: to_cents(data.get("tax"), "tax")) or 0
     subtotal = check(lambda: to_cents(data.get("subtotal"), "subtotal"))
+    if not number and issue_date and total is not None:
+        number = f"RECEIPT {issue_date} {Decimal(total) / 100:.2f}"  # the same slip twice is then a duplicate
+    paid = data.get("paid")
+    if paid is not None:  # the document shows it is already paid, e.g. a receipt paid in cash
+        if not isinstance(paid, dict) or not str(paid.get("method") or "").strip():
+            errors.append('paid: {"method": "cash", "date": "YYYY-MM-DD", "reference": ...}')
+            paid = None
+        elif kind == "receivable":
+            errors.append("paid: only for bills and receipts; record customer payments with pay")
+            paid = None
+        else:
+            paid = {"method": str(paid["method"]).strip(), "reference": str(paid.get("reference") or "").strip() or None,
+                    "date": check(lambda: to_date(paid.get("date"), "paid.date")) or issue_date}
 
     lines = []
     for n, line in enumerate(data.get("lines") or [], 1):
@@ -338,6 +355,12 @@ def ingest(conn, data, actor="claude"):
             "INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents) VALUES (?,?,?,?,?)",
             [(inv_id, *l) for l in lines])
         log(conn, actor, inv_id, "created", {"source_file": source})
+        if paid and total and total > 0:
+            pay_id = conn.execute(
+                "INSERT INTO payments(invoice_id, paid_on, amount_cents, method, reference) VALUES (?,?,?,?,?)",
+                (inv_id, paid["date"], total, paid["method"], paid["reference"])).lastrowid
+            log(conn, actor, inv_id, "payment added", {"payment_id": pay_id, "amount_cents": total,
+                                                       "paid_on": paid["date"], "method": paid["method"]})
         write_checks(conn, inv_id, tax_checks, scenario)
         if bank:  # the seller's account: the vendor's on a bill, ours on an invoice we sent
             owner = pid if kind == "payable" else None

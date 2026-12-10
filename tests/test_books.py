@@ -569,6 +569,37 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(cli(["--db", str(self.db), "report", "bs", "--from", "2026-01-01"]), 1)
 
 
+class ReceiptTest(unittest.TestCase):
+    setUp, tearDown = BooksTest.setUp, BooksTest.tearDown
+    SLIP = {"receipt": True, "seller": {"name": "Shell Station A12"}, "issue_date": "2026-12-03", "currency": "EUR",
+            "total": "60.50", "tax": "10.50", "lines": [{"description": "Diesel", "amount": "50.00"}]}
+
+    def test_cash_receipt_is_a_paid_expense(self):
+        books.save_account(self.conn, "6300", {"name": "Fuel", "type": "expense"}, "Karan")
+        row = books.ingest(self.conn, {**self.SLIP, "account": "6300", "paid": {"method": "cash"}})
+        self.assertEqual((row["kind"], row["side_check"], row["number"]), ("payable", "receipt", "RECEIPT 2026-12-03 60.50"))
+        self.assertEqual((row["payment_state"], row["flags"]), ("paid", ""))
+        self.assertEqual(books.summary(self.conn)["monthly_cash"], [])  # not approved yet
+        books.set_status(self.conn, row["id"], "approved", "Priya")
+        self.assertEqual(books.summary(self.conn)["monthly_cash"][0]["paid_cents"], 6050)
+        b = {(r["code"]): r["balance_cents"] for r in books.account_balances(self.conn)}
+        self.assertEqual((b["6300"], b["1200"], b["1000"]), (5000, 1050, -6050))  # paid out of cash
+        with self.assertRaisesRegex(ValueError, "duplicate"):  # the same slip again
+            books.ingest(self.conn, {**self.SLIP, "paid": {"method": "cash"}})
+
+    def test_card_receipt_waits_for_the_bank_line(self):
+        row = books.ingest(self.conn, {**self.SLIP, "number": "T-88"})
+        self.assertEqual((row["number"], row["payment_state"]), ("T-88", "unpaid"))
+
+    def test_receipt_and_paid_mistakes(self):
+        with self.assertRaisesRegex(ValueError, "seller is your company"):
+            books.ingest(self.conn, {**self.SLIP, "seller": {"name": COMPANY["legal_name"]}})
+        with self.assertRaisesRegex(ValueError, "paid:"):
+            books.ingest(self.conn, {**self.SLIP, "paid": {"date": "2026-12-03"}})
+        with self.assertRaisesRegex(ValueError, "number: required"):
+            books.ingest(self.conn, {**SAMPLE, "number": ""})  # invoices still need their number
+
+
 class MigrationTest(unittest.TestCase):
     def test_parallel_connects_do_not_collide(self):  # the dashboard serves requests on threads
         with tempfile.TemporaryDirectory() as tmp:

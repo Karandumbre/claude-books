@@ -57,6 +57,13 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 To share the books within a team, put the `books/` folder somewhere everyone's Claude can reach
 (a shared drive). SQLite handles a few people well; it is not meant for many people writing at once.
 
+## Receipts and petty cash
+
+Upload a receipt or till slip (fuel, taxi, a cash purchase) and Claude saves it as an expense on the right account,
+with no invoice number or buyer needed. Paid in cash, it is recorded as paid from petty cash straight away; paid by
+card, it is paid when the bank statement line is matched. The same slip uploaded twice is caught as a duplicate.
+Receipts go through the same review and approval as bills.
+
 ## Sending invoices
 
 Ask Claude ("invoice Blue Fern for 10 hours of consulting at €95") or click **New invoice** under Receivables.

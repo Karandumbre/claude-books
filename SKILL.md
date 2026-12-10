@@ -174,6 +174,27 @@ the vendor using contact details they already had, not ones printed on this invo
 They do not block saving. Re-read the invoice: if you misread a number, fix it with `books.py update`;
 if the invoice itself is wrong, leave it and tell the user, so the bookkeeper sees it.
 
+## Receipts and cash expenses
+
+Most small spending has a receipt or till slip, not an invoice: fuel, a taxi, office tea, a cash purchase.
+Ingest it the same way, with `"receipt": true`:
+
+```json
+{"receipt": true, "seller": {"name": "Shell Station A12"}, "issue_date": "2026-12-03", "currency": "EUR",
+ "total": "60.50", "tax": "10.50", "account": "6300", "paid": {"method": "cash"},
+ "lines": [{"description": "Diesel 32 l", "amount": "50.00"}], "source_file": "shell-2026-12-03.jpg"}
+```
+
+- A receipt is always something the company bought, so no buyer is needed. Leave `number` out if none is
+  printed: it gets `RECEIPT <date> <total>`, so the same slip uploaded twice is caught as a duplicate.
+- Put it on a fitting expense `account` (add one such as 6300 Fuel or 6400 Travel if the chart lacks it).
+  Copy the tax only if the receipt shows it separately; otherwise leave `tax` out.
+- `paid` records the payment at once. Use it only when the receipt shows it was paid in **cash**: cash
+  payments go to account 1000 Cash (petty cash). Paid by card or bank transfer? Leave `paid` out; the
+  payment is recorded when the bank statement line is matched, so it is not counted twice.
+- Taking cash out of the bank for petty cash: ignore that bank line with `--account 1000`.
+- Like every bill, a receipt counts only once the bookkeeper approves it.
+
 ## Creating and sending invoices
 
 When the user asks you to invoice a customer:

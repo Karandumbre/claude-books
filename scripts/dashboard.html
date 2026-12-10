@@ -108,6 +108,7 @@ const money = (c, cur) => {
   try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD" }).format(c / 100); }
   catch { return dec(c) + " " + esc(cur); }
 };
+const docType = i => i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill";
 const today = () => new Date().toLocaleDateString("en-CA");
 // Accounts an invoice or bank line can go to; control and bank accounts are posted automatically.
 const postable = () => (state.accounts || []).filter(a => !["1100", "1200", "2000", "2100"].includes(a.code) && !a.code.startsWith("BANK-"));
@@ -153,7 +154,7 @@ function invoiceTable(rows) {
     <th class="num">Total</th><th class="num">Balance</th><th>Status</th><th>Checks</th></tr></thead><tbody>
     ${rows.map(i => `<tr class="click${i.id === state.id ? " sel" : ""}" data-id="${i.id}">
       <td><button class="link" data-id="${i.id}">${esc(i.number)}</button></td>
-      <td>${i.kind === "payable" ? "Bill" : "Invoice"}</td>
+      <td>${docType(i)}</td>
       <td>${esc(i.party)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
       <td class="num">${money(i.total_cents, i.currency)}</td>
       <td class="num">${money(i.balance_cents, i.currency)}</td>
@@ -342,7 +343,7 @@ function renderDetail(d) {
     `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
   aside.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-      <div><strong>${i.kind === "payable" ? "Bill from" : "Invoice to"} ${esc(i.party)}</strong><br>
+      <div><strong>${i.kind === "payable" ? docType(i) + " from" : "Invoice to"} ${esc(i.party)}</strong><br>
         <span class="bar" style="margin:0">#${esc(i.number)} · ${statusPills(i)}</span></div>
       <button class="btn" id="close" aria-label="Close details">✕</button>
     </div>
