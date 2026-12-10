@@ -349,7 +349,32 @@ Prepare returns for the bookkeeper or accountant to check and file. Never file o
    claimable yet; the supplier may file it later, so it can match next month), `differs`, and
    `not_in_books` (bills the user may have missed: ask for them).
 5. For GSTR-3B, base input tax credit on bills that matched 2B, and say which were left out and why.
-6. Record purchases with what the return needs: `tax_split` (e.g. `"IGST 100"` or `"CGST 50, SGST 50"`),
+6. VAT and similar returns with numbered boxes: save the boxes once in the country rules as `return`, then
+   `books.py vatreturn --from 2026-10-01 --to 2026-12-31` gives each box's taxable amount and tax, and
+   `due_cents` (tax to pay; negative is a refund). Research the current return form first and keep it simple:
+
+   ```json
+   "return": {"name": "btw-aangifte", "lists": {"EU": ["AT", "BE", "...", "SE"]},
+     "boxes": [{"box": "1a", "label": "Sales at 21%", "include": [{"kind": "sale", "party": "domestic", "rates": [21]}]},
+               {"box": "3b", "label": "Supplies to EU countries", "include": [{"kind": "sale", "party": "foreign", "countries": "EU"}]},
+               {"box": "4a", "label": "Services from outside the EU", "include": [{"kind": "purchase", "party": "foreign", "not_countries": "EU", "reverse_charge": true, "tax": 21}]},
+               {"box": "5b", "label": "Input VAT", "include": [{"kind": "purchase", "reverse_charge": false}, {"kind": "purchase", "reverse_charge": true, "tax": 21}]}],
+     "due": {"add": ["1a", "4a"], "subtract": ["5b"]}}
+   ```
+
+   A box adds up every tax line that matches any of its filters. Filter keys: `kind` (sale, purchase),
+   `rates`, `party` (domestic, foreign: compared with the contact's country), `countries` / `not_countries`
+   (codes or a list name), `reverse_charge`, `with_tax_id`, and `tax`: `"printed"` (default), `"none"`, or a
+   rate, to work out the tax the buyer owes under reverse charge (put that box in both `add` and, for the
+   deduction, a box in `subtract`). Boxes you cannot fill from the books (corrections, import VAT paid at
+   customs) get an empty `include`; tell the user to fill them in. `set_rules` checks the structure.
+   Read `notes` and `unplaced` before you report: tax lines that fit no box, unknown rates, and documents in
+   another currency (not converted yet) are listed there, never silently dropped. Round to whole units only
+   if the form asks for it, and say which way.
+7. Mark reverse charge: set `"reverse_charge": true` when ingesting a bill or drafting an invoice where the
+   buyer accounts for the tax (EU business services, imported services, domestic reverse charge), and
+   check the contact's `country` is right: boxes depend on both.
+8. Record purchases with what the return needs: `tax_split` (e.g. `"IGST 100"` or `"CGST 50, SGST 50"`),
    `place_of_supply`, and per line `tax_rate` and `code` when the bill shows them.
 
 ## Things you must not do

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   place_of_supply TEXT,  -- where the supply is taxed, when the country requires it (e.g. India: state and code)
   tax_split      TEXT,   -- JSON: how each rate's tax is divided, e.g. [{"name":"CGST","share":50},{"name":"SGST","share":50}]
   account_code   TEXT,   -- ledger account for the amount before tax; NULL = 4000 Sales or 5000 Purchases
+  reverse_charge INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1)),  -- the buyer accounts for the tax
   UNIQUE (kind, party_id, number)
 );
 
@@ -219,7 +220,7 @@ SELECT
   i.total_cents - COALESCE(pay.paid, 0) AS balance_cents,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
-  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code,
+  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code, i.reverse_charge,
   CASE WHEN COALESCE(pay.paid, 0) = 0 THEN 'unpaid'
        WHEN COALESCE(pay.paid, 0) < i.total_cents THEN 'partial'
        ELSE 'paid' END AS payment_state,

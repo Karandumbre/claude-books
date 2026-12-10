@@ -367,6 +367,8 @@ function renderDetail(d) {
       ${field("tax", "Tax", dec(i.tax_cents), "number")}
       ${field("total", "Total", dec(i.total_cents), "number")}
       ${field("currency", "Currency", i.currency)}
+      <label>Reverse charge (buyer pays the VAT)<select name="reverse_charge">
+        <option value="0">No</option><option value="1"${i.reverse_charge ? " selected" : ""}>Yes</option></select></label>
       <label class="wide">Ledger account (amount before tax)${accountSelect("account", i.account_code,
         i.kind === "payable" ? "5000 Purchases and expenses (default)" : "4000 Sales (default)")}</label>
       <label class="wide">Notes<textarea name="notes">${esc(i.notes)}</textarea></label>

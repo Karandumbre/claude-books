@@ -113,6 +113,11 @@ Give Claude your GSTR-2B (what suppliers reported) and it matches it with your a
 it or with different amounts get a warning, so you know which input tax credit is at risk, and invoices in 2B that
 are not in your books are listed.
 
+For VAT returns with numbered boxes (the Dutch btw-aangifte, the Norwegian mva-melding, ...), Claude saves which
+sales and purchases go in each box with your country's rules, and `books.py vatreturn --from --to` adds them up:
+taxable amount and tax per box, reverse charge counted on both sides, and the amount to pay or reclaim. Anything
+that fits no box, or is in another currency, is listed rather than left out.
+
 ## Tax rules for any country
 
 There are no built-in country packs. At setup Claude asks about your tax situation (registered or not, which scheme,

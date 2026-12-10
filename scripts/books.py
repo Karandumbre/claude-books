@@ -27,6 +27,7 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py ledger [--from] [--to] [--account CODE]   (the double-entry ledger)
   books.py report trial|pl|bs [--from] [--to]        (trial balance, profit and loss, balance sheet)
   books.py taxreport --from --to                     (data for a tax return: GSTR-1/3B, VAT)
+  books.py vatreturn --from --to                     (return box totals, from the boxes in the country rules)
   books.py taxmatch filing.json --from --to [--source GSTR-2B]  (match suppliers' filings with bills)
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
@@ -46,7 +47,7 @@ SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
-            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account")
+            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account", "reverse_charge")
 ROLES = ("customer", "vendor", "both")
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
                   "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no")
@@ -68,7 +69,8 @@ NEW_COLUMNS = {
     "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
                  ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT"),
-                 ("account_code", "TEXT")],
+                 ("account_code", "TEXT"),
+                 ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
@@ -151,6 +153,14 @@ def to_currency(value):
     if len(cur) != 3 or not cur.isalpha():
         raise ValueError(f"currency: use a 3-letter code like USD, EUR, INR: {value!r}")
     return cur
+
+
+def to_flag(value, field):
+    if value in (None, "", False, 0, "0", "false", "no", "No", "False"):
+        return 0
+    if value in (True, 1, "1", "true", "yes", "Yes", "True"):
+        return 1
+    raise ValueError(f"{field}: true or false: {value!r}")
 
 
 def to_actor(value):
@@ -302,6 +312,7 @@ def ingest(conn, data, actor="claude"):
         number = f"RECEIPT {issue_date} {Decimal(total) / 100:.2f}"  # the same slip twice is then a duplicate
     place = str(data.get("place_of_supply") or "").strip() or None
     split = check(lambda: clean_split(data.get("tax_split")))
+    reverse = check(lambda: to_flag(data.get("reverse_charge"), "reverse_charge")) or 0
     paid = data.get("paid")
     if paid is not None:  # the document shows it is already paid, e.g. a receipt paid in cash
         if not isinstance(paid, dict) or not str(paid.get("method") or "").strip():
@@ -360,10 +371,10 @@ def ingest(conn, data, actor="claude"):
         cur = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency,
                  subtotal_cents, tax_cents, total_cents, source_file, notes, side_check, account_code,
-                 place_of_supply, tax_split)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 place_of_supply, tax_split, reverse_charge)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check,
-             account, place, json.dumps(split) if split else None))
+             account, place, json.dumps(split) if split else None, reverse))
         inv_id = cur.lastrowid
         conn.executemany(
             """INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents, tax_rate, item_code,
@@ -420,6 +431,8 @@ def update_invoice(conn, inv_id, fields, actor):
             new, old, col = to_currency(value), before["currency"], "currency"
         elif key == "account":
             new, old, col = posting_account(conn, value), before["account_code"], "account_code"
+        elif key == "reverse_charge":
+            new, old, col = to_flag(value, key), before["reverse_charge"], "reverse_charge"
         elif key == "tax_split":  # on a recorded invoice it only divides the tax it shows
             split = clean_split(value)
             new, old, col = json.dumps(split) if split else None, before["tax_split"], "tax_split"
@@ -748,6 +761,8 @@ def set_rules(conn, country, rules, actor):
     sources = rules.get("sources") or []
     if not isinstance(sources, list) or not all(str(u).startswith(("https://", "http://")) for u in sources):
         raise ValueError("rules.sources: a list of http(s) links")
+    if "return" in rules:
+        clean_return(rules["return"])
     rules = {**rules, "country": country}
     before = get_rules(conn, country)
     with conn:
@@ -938,16 +953,17 @@ def create_draft(conn, data, actor="claude"):
     notes = str(data.get("notes") or "").strip() or None
     place = str(data.get("place_of_supply") or "").strip() or None
     split = check(lambda: clean_split(data.get("tax_split")))
+    reverse = check(lambda: to_flag(data.get("reverse_charge"), "reverse_charge")) or 0
     if errors:
         raise ValueError("draft not saved:\n  " + "\n  ".join(errors))
     with conn:
         pid = upsert_party(conn, {"name": contact["name"]} if contact else customer, "receivable")
         inv_id = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency, subtotal_cents,
-                 tax_cents, total_cents, notes, issue_state, tax_scenario, place_of_supply, tax_split)
-               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?, ?, ?)""",
+                 tax_cents, total_cents, notes, issue_state, tax_scenario, place_of_supply, tax_split, reverse_charge)
+               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?, ?, ?, ?)""",
             (pid, f"DRAFT-{os.urandom(6).hex()}", issue_date, due_date, currency, notes, scenario, place,
-             json.dumps(split) if split else None)).lastrowid
+             json.dumps(split) if split else None, reverse)).lastrowid
         conn.execute("UPDATE invoices SET number = ? WHERE id = ?", (f"DRAFT-{inv_id}", inv_id))
         total = store_lines(conn, inv_id, rows)
         write_checks(conn, inv_id, tax_checks, scenario)
@@ -1475,10 +1491,10 @@ def split_amount(tax_cents, split):
     return parts
 
 
-def doc_tax(inv, rows):
+def doc_tax(inv, rows, known_rates=()):
     """Tax per rate for one invoice: [{rate, taxable_cents, tax_cents, parts: {name: cents}}].
     Invoices issued here are worked out from their lines. Recorded ones keep the tax they show; their rate is
-    known only when every line gives the same one."""
+    known when every line gives the same one, or when the tax fits exactly one of the country's known rates."""
     split = json.loads(inv["tax_split"]) if inv["tax_split"] else None
     if inv["issue_state"] == "issued":
         return [{"rate": rate, "taxable_cents": g[0], "tax_cents": g[1],
@@ -1486,6 +1502,9 @@ def doc_tax(inv, rows):
                 for rate, g in sorted(tax_by_rate(rows, split).items())]
     rates = {r[4] for r in rows}
     rate = rates.pop() if len(rates) == 1 and None not in rates else None
+    if rate is None and inv["tax_cents"] and inv["subtotal_cents"] and not any(r[4] is not None for r in rows):
+        fits = [r for r in known_rates if abs(Decimal(inv["subtotal_cents"]) * r / 100 - inv["tax_cents"]) <= max(len(rows), 1)]
+        rate = float(fits[0]) if len(fits) == 1 else None  # within a cent per line of exactly one rate
     return [{"rate": rate, "taxable_cents": inv["subtotal_cents"], "tax_cents": inv["tax_cents"],
              "parts": dict(split_amount(inv["tax_cents"], split))}]
 
@@ -1501,14 +1520,18 @@ def tax_report(conn, start, end):
            JOIN parties p ON p.id = v.party_id
            WHERE v.status = 'approved' AND v.issue_date BETWEEN ? AND ? ORDER BY v.issue_date, v.id""",
         (start, end)).fetchall()
+    home = (get_company(conn) or {}).get("country")
+    known = [Decimal(str(r["rate"])) for r in ((get_rules(conn, home) or {}).get("rules") or {}).get("rates", [])
+             if isinstance(r, dict) and isinstance(r.get("rate"), (int, float)) and r["rate"] > 0]
     docs, totals, items = [], {}, {}
     for inv in invs:
         rows = [tuple(r) for r in conn.execute(
             """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code, unit
                FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv["id"],))]
-        buckets = doc_tax(inv, rows)
+        buckets = doc_tax(inv, rows, known if (inv["party_country"] or home) == home else ())
         docs.append({k: inv[k] for k in ("id", "kind", "number", "issue_date", "party", "party_tax_id", "party_country",
-                                         "place_of_supply", "currency", "total_cents", "side_check")} | {"rates": buckets})
+                                         "place_of_supply", "currency", "total_cents", "side_check", "reverse_charge")}
+                     | {"rates": buckets})
         for b in buckets:
             t = totals.setdefault((inv["kind"], inv["currency"], b["rate"]), {"taxable_cents": 0, "tax_cents": 0, "parts": {}})
             t["taxable_cents"] += b["taxable_cents"]; t["tax_cents"] += b["tax_cents"]
@@ -1540,6 +1563,116 @@ def tax_report(conn, start, end):
         "items": [{"currency": c, "code": code, "unit": u, "rate": r, "with_tax_id": b2b, **it}
                   for (c, code, u, r, b2b), it in items.items()],
     }
+
+
+RETURN_FILTER_KEYS = {"kind", "rates", "party", "countries", "not_countries", "reverse_charge", "with_tax_id", "tax"}
+
+
+def clean_return(ret):
+    """Check the `return` part of a country's rules: which sales and purchases go in which box.
+    {"name": "...", "lists": {"EU": ["BE", ...]}, "boxes": [{"box": "1a", "label": "...", "include": [filter, ...]}],
+     "due": {"add": ["1a", ...], "subtract": ["5b"]}}
+    A filter picks tax lines: kind sale|purchase, rates [21], party domestic|foreign, countries / not_countries
+    (codes or a list name), reverse_charge, with_tax_id (true/false), and tax: "printed" (default), "none", or a
+    rate to work out the tax the buyer owes under reverse charge."""
+    if not isinstance(ret, dict) or not isinstance(ret.get("boxes"), list) or not ret["boxes"]:
+        raise ValueError('rules.return: {"boxes": [{"box": "1a", "label": ..., "include": [...]}], "due": {...}}')
+    lists = ret.get("lists") or {}
+    if not isinstance(lists, dict) or not all(isinstance(v, list) for v in lists.values()):
+        raise ValueError("rules.return.lists: names mapped to lists of country codes")
+    names = []
+    for n, box in enumerate(ret["boxes"], 1):
+        f = f"rules.return.boxes[{n}]"
+        if not isinstance(box, dict) or not str(box.get("box") or "").strip():
+            raise ValueError(f"{f}.box: required")
+        names.append(str(box["box"]))
+        if not isinstance(box.get("include"), list):
+            raise ValueError(f"{f}.include: a list of filters (it may be empty for a box you fill in by hand)")
+        for flt in box["include"]:
+            bad = set(flt) - RETURN_FILTER_KEYS if isinstance(flt, dict) else {"(not an object)"}
+            if bad:
+                raise ValueError(f"{f}.include: unknown {', '.join(sorted(bad))}; use {', '.join(sorted(RETURN_FILTER_KEYS))}")
+            if flt.get("kind") not in (None, "sale", "purchase") or flt.get("party") not in (None, "domestic", "foreign"):
+                raise ValueError(f"{f}.include: kind is sale or purchase; party is domestic or foreign")
+            for key in ("countries", "not_countries"):
+                if isinstance(flt.get(key), str) and flt[key] not in lists:
+                    raise ValueError(f"{f}.include.{key}: no list named {flt[key]!r} in rules.return.lists")
+            tax = flt.get("tax", "printed")
+            if tax not in ("printed", "none") and not (isinstance(tax, (int, float)) and 0 <= tax <= 100):
+                raise ValueError(f'{f}.include.tax: "printed", "none", or a rate to self-assess')
+    if len(set(names)) != len(names):
+        raise ValueError("rules.return.boxes: each box name once")
+    due = ret.get("due") or {}
+    unknown = [b for b in (due.get("add") or []) + (due.get("subtract") or []) if b not in names]
+    if unknown:
+        raise ValueError(f"rules.return.due: no box {', '.join(map(str, unknown))}")
+    return ret
+
+
+def return_filter_matches(flt, doc, line, home, lists):
+    country = (doc["party_country"] or home or "").upper()
+    in_list = lambda v: country in [c.upper() for c in (lists.get(v, []) if isinstance(v, str) else v)]
+    return ((flt.get("kind") is None or flt["kind"] == ("sale" if doc["kind"] == "receivable" else "purchase"))
+            and ("rates" not in flt or line["rate"] in flt["rates"])
+            and (flt.get("party") is None or (country == home) == (flt["party"] == "domestic"))
+            and ("countries" not in flt or in_list(flt["countries"]))
+            and ("not_countries" not in flt or not in_list(flt["not_countries"]))
+            and ("reverse_charge" not in flt or bool(doc["reverse_charge"]) == bool(flt["reverse_charge"]))
+            and ("with_tax_id" not in flt or bool(doc["party_tax_id"]) == bool(flt["with_tax_id"])))
+
+
+def vat_return(conn, start, end):
+    """Box totals for the company's VAT (or similar) return, from the boxes saved in its country's rules.
+    A tax line may count in several boxes (reverse charge: tax owed and tax deducted). Lines that fit no box,
+    and documents in other currencies, are listed in notes instead of being left out silently."""
+    company = get_company(conn) or {}
+    home = (company.get("country") or "").upper()
+    ret = ((get_rules(conn, home) or {}).get("rules") or {}).get("return")
+    if not ret:
+        raise ValueError(f"no return boxes saved for {home or 'your country'}: research the current return and save "
+                         "them as rules.return (see SKILL.md)")
+    clean_return(ret)
+    lists, base = ret.get("lists") or {}, company.get("base_currency")
+    report = tax_report(conn, start, end)
+    boxes = {str(b["box"]): {"box": str(b["box"]), "label": b.get("label"), "taxable_cents": 0, "tax_cents": 0,
+                             "documents": []} for b in ret["boxes"]}
+    unplaced, other = [], []
+    for doc in report["documents"]:
+        if doc["currency"] != base:
+            other.append(doc["number"])
+            continue
+        for line in doc["rates"]:
+            placed = False
+            for b in ret["boxes"]:
+                for flt in b["include"]:
+                    if not return_filter_matches(flt, doc, line, home, lists):
+                        continue
+                    tax = flt.get("tax", "printed")
+                    out = boxes[str(b["box"])]
+                    out["taxable_cents"] += line["taxable_cents"]
+                    out["tax_cents"] += (line["tax_cents"] if tax == "printed" else 0 if tax == "none" else
+                                         int((Decimal(line["taxable_cents"]) * Decimal(str(tax)) / 100)
+                                             .quantize(Decimal(1), ROUND_HALF_UP)))
+                    if doc["number"] not in out["documents"]:
+                        out["documents"].append(doc["number"])
+                    placed = True
+                    break  # one filter per box: a line counts once in each box
+            if not placed and (line["taxable_cents"] or line["tax_cents"]):
+                unplaced.append({"number": doc["number"], "kind": doc["kind"], "party": doc["party"],
+                                 "country": doc["party_country"], "rate": line["rate"],
+                                 "reverse_charge": bool(doc["reverse_charge"]), "taxable_cents": line["taxable_cents"]})
+    notes = list(report["notes"])
+    if other:
+        notes.append(f"in another currency than {base}, so not in any box (convert at the rate the rules require): "
+                     + ", ".join(other))
+    if unplaced:
+        notes.append(f"{len(unplaced)} tax line(s) fit no box: see unplaced")
+    due = ret.get("due") or {}
+    # shortcut: amounts stay in cents; rounding to whole units, where a return asks for it, is left to Claude
+    return {"country": home, "name": ret.get("name"), "from": report["from"], "to": report["to"], "currency": base,
+            "boxes": list(boxes.values()), "notes": notes, "unplaced": unplaced,
+            "due_cents": (sum(boxes[b]["tax_cents"] for b in due.get("add") or [])
+                          - sum(boxes[b]["tax_cents"] for b in due.get("subtract") or [])) if due else None}
 
 
 def invoice_key(number):
@@ -1722,6 +1855,8 @@ def main(argv=None):
     p.add_argument("--account")
     p = sub.add_parser("taxreport"); p.add_argument("--from", dest="start", required=True)
     p.add_argument("--to", dest="end", required=True)
+    p = sub.add_parser("vatreturn"); p.add_argument("--from", dest="start", required=True)
+    p.add_argument("--to", dest="end", required=True)
     p = sub.add_parser("taxmatch"); p.add_argument("file", help="JSON, or -")
     p.add_argument("--from", dest="start", required=True); p.add_argument("--to", dest="end", required=True)
     p.add_argument("--source", default="GSTR-2B", help="name of the filing (default GSTR-2B)")
@@ -1816,6 +1951,8 @@ def main(argv=None):
                 out = ledger_entries(conn, a.start, a.end, a.account)
             elif a.cmd == "taxreport":
                 out = tax_report(conn, a.start, a.end)
+            elif a.cmd == "vatreturn":
+                out = vat_return(conn, a.start, a.end)
             elif a.cmd == "taxmatch":
                 out = match_filings(conn, json.loads(read_input(a.file)), a.start, a.end, a.source, a.actor)
             elif a.cmd == "report":

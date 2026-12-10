@@ -47,6 +47,22 @@ class CountryTest(unittest.TestCase):
     def draft(self, customer, lines, **extra):
         return books.create_draft(self.conn, {"customer": customer, "lines": lines, **extra})
 
+    def issued(self, customer, lines, **extra):
+        """Issue a draft and date it in November, the return period in these tests."""
+        inv = books.issue_invoice(self.conn, self.draft(customer, lines, **extra)["id"], "Karan")["invoice"]
+        self.conn.execute("UPDATE invoices SET issue_date = '2026-11-25' WHERE id = ?", (inv["id"],))
+        return inv
+
+    def approved_bill(self, seller, number, subtotal, tax, **extra):
+        row = self.bill(seller, number, subtotal, tax, **extra)
+        books.set_status(self.conn, row["id"], "approved", "Karan")
+        return row
+
+    def boxes(self):
+        r = books.vat_return(self.conn, "2026-11-01", "2026-11-30")
+        return r, {b["box"]: (b["taxable_cents"], b["tax_cents"]) for b in r["boxes"]}
+
+
     def rates(self):
         return [r["rate"] for r in books.get_rules(self.conn, self.country)["rules"]["rates"]]
 
@@ -151,13 +167,12 @@ class IndiaTest(CountryTest):
     def test_gst_return_data(self):
         self.gst_month()
         r = books.tax_report(self.conn, "2026-11-01", "2026-11-30")
-        self.assertEqual(r["notes"], ["tax rate unknown (lines give no single rate) on: PH-0042"])
+        self.assertEqual(r["notes"], [])  # PH-0042 has no lines, but 180 on 1000 fits only 18%
         t = {(x["kind"], x["rate"]): (x["taxable_cents"], x["parts"]) for x in r["totals"]}
         # sales: 4000 at 18% and 100 at 5% on each of the two invoices
         self.assertEqual(t[("receivable", 18)], (800000, {"CGST": 36000, "SGST": 36000, "IGST": 72000}))
         self.assertEqual(t[("receivable", 5)], (20000, {"CGST": 250, "SGST": 250, "IGST": 500}))
-        self.assertEqual(t[("payable", 18)], (6000000, {"IGST": 1080000}))
-        self.assertEqual(t[("payable", None)], (100000, {"CGST": 9000, "SGST": 9000}))
+        self.assertEqual(t[("payable", 18)], (6100000, {"IGST": 1080000, "CGST": 9000, "SGST": 9000}))
         hsn = {(i["code"], i["with_tax_id"]): (i["unit"], i["quantity"], i["taxable_cents"]) for i in r["items"]}
         self.assertEqual((hsn[("7306", True)], hsn[("7318", True)]), (("NOS", 20, 800000), (None, 200, 20000)))
         sales = [d for d in r["documents"] if d["kind"] == "receivable"]
@@ -240,6 +255,38 @@ class NetherlandsTest(CountryTest):
         self.assertIn("intra-Community supply", books.render_invoice(self.conn, d["id"]))
 
 
+    def test_vat_return_boxes(self):
+        nl = {"name": "Bakkerij de Jong B.V.", "tax_id": "NL001234567B01", "country": "NL"}
+        self.issued(nl, [{"description": "Office chairs", "unit_price": "1000", "tax_rate": "21"},
+                         {"description": "Books", "unit_price": "200", "tax_rate": "9"}])
+        self.issued({"name": "Berliner Bau GmbH", "tax_id": "DE123456789", "country": "DE"},
+                    [{"description": "Desks", "unit_price": "500", "tax_rate": "0"}], reverse_charge=True)
+        self.issued({"name": "Acme Inc", "country": "US"}, [{"description": "Lamps", "unit_price": "300", "tax_rate": "0"}])
+        self.approved_bill({"name": "Kantoorhuis Amstel B.V.", "tax_id": "NL112233442B01", "country": "NL"},
+                           "KA-1", "400.00", "84.00")
+        self.approved_bill({"name": "Cloudsoft Inc", "country": "US"}, "CS-77", "100.00", "0", reverse_charge=True)
+        self.approved_bill({"name": "Cloudsoft Inc", "country": "US"}, "CS-78", "50.00", "0", currency="USD",
+                           reverse_charge=True)
+        r, b = self.boxes()
+        self.assertEqual((b["1a"], b["1b"], b["3a"], b["3b"]), ((100000, 21000), (20000, 1800), (30000, 0), (50000, 0)))
+        self.assertEqual((b["4a"], b["4b"], b["5b"]), ((10000, 2100), (0, 0), (50000, 8400 + 2100)))
+        self.assertEqual(r["due_cents"], 21000 + 1800 + 2100 - 10500)
+        self.assertEqual(r["unplaced"], [])
+        self.assertEqual(len(r["notes"]), 1)
+        self.assertIn("CS-78", r["notes"][0])  # USD bill: not converted, so listed instead of left out
+
+    def test_return_boxes_are_checked_when_saved(self):
+        rules = FIX["rules"]["NL"]
+        bad = {**rules["return"], "boxes": [{"box": "1a", "include": [{"kind": "sale", "rate": [21]}]}]}
+        with self.assertRaisesRegex(ValueError, "unknown rate"):
+            books.set_rules(self.conn, "NL", {**rules, "return": bad}, "claude")
+        with self.assertRaisesRegex(ValueError, "no box 9z"):
+            books.set_rules(self.conn, "NL", {**rules, "return": {**rules["return"], "due": {"add": ["9z"]}}}, "claude")
+        books.set_rules(self.conn, "NL", {k: v for k, v in rules.items() if k != "return"}, "claude")
+        with self.assertRaisesRegex(ValueError, "no return boxes saved for NL"):
+            books.vat_return(self.conn, "2026-11-01", "2026-11-30")
+
+
 class NorwayTest(CountryTest):
     country = "NO"
 
@@ -269,6 +316,24 @@ class NorwayTest(CountryTest):
         with self.assertRaisesRegex(ValueError, "not a valid IBAN"):
             books.add_bank_account(self.conn, None, {"iban": "NO94 8601 1117 947"}, "Karan")
 
+
+
+    def test_mva_return_codes(self):
+        oslo = {"name": "Oslo Regnskap AS", "tax_id": "NO923609016MVA", "country": "NO"}
+        self.issued(oslo, [{"description": "Consulting", "unit_price": "10000", "tax_rate": "25"},
+                           {"description": "Catering", "unit_price": "1000", "tax_rate": "15"}])
+        self.issued({"name": "Svensk Data AB", "tax_id": "SE556677889901", "country": "SE"},
+                    [{"description": "Consulting", "unit_price": "5000", "tax_rate": "0"}], reverse_charge=True)
+        self.approved_bill({"name": "Vestland Kontorservice AS", "tax_id": "NO812345672MVA", "country": "NO"},
+                           "5521", "8000.00", "2000.00")
+        self.approved_bill({"name": "Cloudsoft Inc", "country": "US"}, "CS-80", "4000.00", "0", reverse_charge=True)
+        self.approved_bill({"name": "Kantina AS", "country": "NO"}, "K-1", "500.00", "0")  # no rate on it
+        r, b = self.boxes()
+        self.assertEqual((b["3"], b["31"], b["52"], b["1"]), ((1000000, 250000), (100000, 15000), (500000, 0), (800000, 200000)))
+        self.assertEqual((b["86"], b["86 deduction"]), ((400000, 100000), (400000, 100000)))
+        self.assertEqual(r["due_cents"], 250000 + 15000 + 100000 - 200000 - 100000)
+        self.assertEqual([u["number"] for u in r["unplaced"]], ["K-1"])
+        self.assertIn("fit no box", r["notes"][-1])
 
 class EvalGraderTest(unittest.TestCase):
     """The grader itself: a right answer passes, a wrong one is caught."""
