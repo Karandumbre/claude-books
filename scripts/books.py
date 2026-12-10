@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """claude-books: payables and receivables in one SQLite file.
 
-Claude uses this CLI; dashboard.py imports the same functions. No dependencies beyond Python 3.9+.
+Claude uses this CLI; dashboard.py imports the same functions. No dependencies beyond Python 3.10+.
 
   books.py init
   books.py ingest invoice.json        (or - to read stdin)

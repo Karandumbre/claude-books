@@ -11,7 +11,7 @@ A Claude skill for small-business payables and receivables.
 
 Every change is logged with who made it, Claude or a named person.
 
-No server to host, no account, no dependencies: Python 3.9+ and one `.db` file.
+No server to host, no account, no dependencies: Python 3.10+ and one `.db` file.
 
 ## Install
 

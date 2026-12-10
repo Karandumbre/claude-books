@@ -14,7 +14,7 @@ For anything big (a ledger, GST returns, a new file format), open an issue first
 
 ## Set up
 
-Python 3.9+ and nothing else. There are no dependencies, and please keep it that way: use the standard library.
+Python 3.10+ and nothing else. There are no dependencies, and please keep it that way: use the standard library.
 
 ```bash
 git clone https://github.com/Karandumbre/claude-books.git

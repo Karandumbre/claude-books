@@ -9,7 +9,7 @@ Payables (bills the business owes) and receivables (invoices customers owe) live
 You do the data entry and answer questions. A person (the bookkeeper) checks every invoice you enter
 in a local dashboard, corrects it and approves it. Only approved invoices count in reports.
 
-All commands below are run with Python 3.9+ from this skill's folder; `books.py` means `python3 <skill folder>/scripts/books.py`.
+All commands below are run with Python 3.10+ from this skill's folder; `books.py` means `python3 <skill folder>/scripts/books.py`.
 There are no dependencies to install.
 
 ## Where the books are
