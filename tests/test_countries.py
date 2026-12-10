@@ -198,6 +198,32 @@ class IndiaTest(CountryTest):
         checks = books.get_invoice(self.conn, b1["id"])["checks"]
         self.assertEqual([c["result"] for c in checks if c["rule"] == "GSTR-2B"], ["warn"])  # replaced, not added
 
+    def test_e_invoice_irn_and_e_way_bill_print(self):
+        local, _, b1, _ = self.gst_month()
+        data = books.show_invoice(self.conn, local["id"])
+        self.assertEqual((data["party"]["tax_id"], data["company"]["tax_id"]), ("27AABCP4321K1ZH", "27AAPFU0939F1ZV"))
+        self.assertEqual([r["parts"] for r in data["rates"]], [{"CGST": 250, "SGST": 250}, {"CGST": 36000, "SGST": 36000}])
+        irn = "a" * 64
+        with self.assertRaisesRegex(ValueError, "64-character"):
+            books.set_e_invoice(self.conn, local["id"], {"irn": "123"})
+        with self.assertRaisesRegex(ValueError, "only invoices issued here"):
+            books.set_e_invoice(self.conn, b1["id"], {"irn": irn})
+        with self.assertRaisesRegex(ValueError, "PNG, JPEG or SVG"):
+            bad = Path(self.tmp.name) / "qr.txt"; bad.write_text("not an image")
+            books.set_e_invoice(self.conn, local["id"], {"qr_image": str(bad)})
+        qr = Path(self.tmp.name) / "qr.png"
+        qr.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 20)
+        books.set_e_invoice(self.conn, local["id"], {"irn": irn, "ack_no": "112610000123456", "ack_date": "2026-11-25 14:32:00",
+                                                     "signed_qr": "eyJhbGciOi...", "qr_image": str(qr)})
+        page = books.render_invoice(self.conn, local["id"])
+        for text in (f"IRN: <code>{irn}</code>", "Ack no: 112610000123456 · 2026-11-25 14:32:00", 'src="data:image/png;base64,'):
+            self.assertIn(text, page)
+        books.set_e_invoice(self.conn, local["id"], {"ewb_no": "331001234567", "ewb_valid_until": "2026-11-27 23:59:00", "qr_image": ""})
+        page = books.render_invoice(self.conn, local["id"])
+        self.assertIn("E-way bill: 331001234567 · valid until 2026-11-27 23:59:00", page)
+        self.assertIn("QR code image not saved yet", page)
+        self.assertEqual(books.get_row(self.conn, local["id"])["total_cents"], local["total_cents"])  # invoice unchanged
+
     def test_financial_year_prefix(self):
         fy = lambda d: books.invoice_prefix("SGT/{fy}/", datetime.date.fromisoformat(d))
         self.assertEqual((fy("2027-03-31"), fy("2027-04-01"), fy("2099-12-01")),

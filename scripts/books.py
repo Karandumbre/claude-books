@@ -18,6 +18,8 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py taxcheck ID checks.json                      (replace an invoice's tax checks)
   books.py draft invoice.json | draftlines ID lines.json (draft an invoice to send; a person issues it)
   books.py render ID   (printable HTML of an invoice you send)    books.py sent ID --to EMAIL
+  books.py show ID     (one invoice with lines, tax per rate, company and customer: for e-invoice exports)
+  books.py einvoice ID irn=... ack_no=... ack_date=... signed_qr=... qr_image=qr.png [ewb_no=... ...]
   books.py statement ACCOUNT_ID statement.json   (import bank statement lines for one of your accounts)
   books.py txns [--all]                          (unmatched lines, each with suggested invoices)
   books.py match TXN_ID INVOICE_ID [--amount]    (record the line as payment of the invoice)
@@ -33,6 +35,7 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
 import argparse
+import base64
 import datetime
 import html
 import json
@@ -58,6 +61,9 @@ BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "
 ACCOUNT_TYPES = ("asset", "liability", "equity", "income", "expense")
 CONTROL_ACCOUNTS = ("1100", "1200", "2000", "2100")  # the ledger view posts these itself
 CREDIT_TYPES = ("liability", "equity", "income")     # balances shown as credit amounts
+# What an e-invoice system returns for an issued invoice, printed on it. India: the IRP's Irn, AckNo, AckDt,
+# SignedQRCode, and e-way bill EwbNo, EwbDt, EwbValidTill. qr_image is a PNG/JPEG/SVG file of the QR code.
+E_INVOICE_FIELDS = ("irn", "ack_no", "ack_date", "signed_qr", "qr_image", "ewb_no", "ewb_date", "ewb_valid_until")
 TXN_FIELDS = ("date", "amount", "currency", "counterparty", "counterparty_iban", "description", "reference", "bank_ref")
 
 # Columns added after the first release. schema.sql creates new databases complete;
@@ -70,7 +76,7 @@ NEW_COLUMNS = {
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
                  ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT"),
                  ("account_code", "TEXT"),
-                 ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))")],
+                 ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
@@ -1055,6 +1061,14 @@ def render_invoice(conn, inv_id):
     has_code = any(r[5] for r in rows)
     split = json.loads(i["tax_split"]) if i["tax_split"] else None
     acct = d["pay_to"] if d["pay_to"] and d["pay_to"]["status"] == "verified" else our_bank_account(conn, i["currency"])
+    ei = json.loads(i["e_invoice"]) if i["e_invoice"] else {}
+    qr = ei.get("qr_image") if str(ei.get("qr_image", "")).startswith("data:image/") else None
+    ei_html = (f"""<div class="einv">{f'<img src="{e(qr)}" alt="Signed QR code" width="140" height="140">' if qr else ''}
+<div>{f"<div>IRN: <code>{e(ei['irn'])}</code></div>" if ei.get('irn') else ''}
+{f"<div>Ack no: {e(ei['ack_no'])}{' · ' + e(ei['ack_date']) if ei.get('ack_date') else ''}</div>" if ei.get('ack_no') else ''}
+{f"<div>E-way bill: {e(ei['ewb_no'])}{' · ' + e(ei['ewb_date']) if ei.get('ewb_date') else ''}"
+ f"{' · valid until ' + e(ei['ewb_valid_until']) if ei.get('ewb_valid_until') else ''}</div>" if ei.get('ewb_no') else ''}
+{'' if qr or not ei.get('irn') else '<div class="mut">QR code image not saved yet</div>'}</div></div>""" if ei else "")
     banner = ("DRAFT: not a valid invoice" if i["issue_state"] == "draft"
               else "VOID" if i["status"] == "rejected" else "")
     lines_html = "".join(
@@ -1081,10 +1095,12 @@ def render_invoice(conn, inv_id):
   th, td {{ padding: 6px 8px; border-bottom: 1px solid #dddbd4; text-align: left; vertical-align: top; }}
   th {{ font-size: 11px; color: #6a6964; }} .n {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }}
   .totals {{ width: 50%; margin-left: auto; }} .totals tr:last-child td {{ font-weight: 700; border-bottom: 2px solid #1c1c1a; }}
+  .einv {{ display: flex; gap: 16px; align-items: center; margin-bottom: 20px; font-size: 12px; }} .einv code {{ word-break: break-all; }}
   .banner {{ border: 2px solid #9a3f16; color: #9a3f16; padding: 8px; text-align: center; font-weight: 700; margin-bottom: 20px; }}
   @media print {{ body {{ margin: 0 auto; }} }}
 </style></head><body>
 {f'<div class="banner">{e(banner)}</div>' if banner else ''}
+{ei_html}
 <div class="top">
   <div><h1>{e(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
     {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
@@ -1103,6 +1119,58 @@ def render_invoice(conn, inv_id):
 {f"<p>{br(i['notes'])}</p>" if i['notes'] else ''}
 {pay_html}
 </body></html>"""
+
+
+def set_e_invoice(conn, inv_id, fields, actor="claude"):
+    """Save what the e-invoice portal returned for an issued invoice, so it prints on the invoice.
+    The invoice itself stays locked; changes are logged with the old values. Empty values remove a field."""
+    actor = to_actor(actor)
+    unknown = set(fields) - set(E_INVOICE_FIELDS)
+    if unknown:
+        raise ValueError(f"cannot set: {', '.join(sorted(unknown))} (allowed: {', '.join(E_INVOICE_FIELDS)})")
+    row = get_row(conn, inv_id)
+    if row["kind"] != "receivable" or row["issue_state"] != "issued":
+        raise ValueError("only invoices issued here get e-invoice details")
+    old = json.loads(row["e_invoice"]) if row["e_invoice"] else {}
+    new = dict(old)
+    for key, value in fields.items():
+        value = str(value or "").strip()
+        if not value:
+            new.pop(key, None)
+            continue
+        if key == "irn" and not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            raise ValueError("irn: the 64-character code the portal returned")
+        if key in ("ack_date", "ewb_date", "ewb_valid_until"):
+            value = value[:19]  # the portal sends "2026-11-25 14:32:00"; keep date and time as given
+        if key == "qr_image":
+            path = Path(value)
+            if not path.is_file():
+                raise ValueError(f"qr_image: no file {value}")
+            data = path.read_bytes()
+            mime = ("image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg" if data[:3] == b"\xff\xd8\xff"
+                    else "image/svg+xml" if b"<svg" in data[:500] else None)
+            if not mime or len(data) > 512_000:
+                raise ValueError("qr_image: a PNG, JPEG or SVG file under 500 KB")
+            value = f"data:{mime};base64,{base64.b64encode(data).decode()}"  # kept in the database, not as a path
+        new[key] = value
+    if new != old:
+        with conn:
+            conn.execute("UPDATE invoices SET e_invoice = ? WHERE id = ?", (json.dumps(new) if new else None, inv_id))
+            short = lambda d: {k: (v[:40] + "…" if len(v) > 40 else v) for k, v in d.items()}
+            log(conn, actor, inv_id, "e-invoice details saved", {"from": short(old), "to": short(new)})
+    return get_row(conn, inv_id)
+
+
+def show_invoice(conn, inv_id):
+    """Everything needed to build an e-invoice or other export: the invoice with lines, tax per rate and part,
+    our company, the customer, and the bank account printed on it."""
+    d = get_invoice(conn, inv_id)
+    i = d["invoice"]
+    rows = [tuple(l[k] for k in ("description", "quantity", "unit_price_cents", "amount_cents", "tax_rate",
+                                 "item_code", "unit")) for l in d["lines"]]
+    return {"invoice": i, "lines": d["lines"], "rates": doc_tax(i, rows), "company": get_company(conn),
+            "party": get_contact(conn, i["party_id"])["contact"], "pay_to": d["pay_to"], "checks": d["checks"],
+            "payments": d["payments"]}
 
 
 # ---------- bank statements ----------
@@ -1838,6 +1906,8 @@ def main(argv=None):
     p = sub.add_parser("draft"); p.add_argument("file", help="JSON, or -")
     p = sub.add_parser("draftlines"); p.add_argument("id", type=int); p.add_argument("file", help="JSON list, or -")
     p = sub.add_parser("render"); p.add_argument("id", type=int)
+    p = sub.add_parser("show"); p.add_argument("id", type=int)
+    p = sub.add_parser("einvoice"); p.add_argument("id", type=int); p.add_argument("changes", nargs="+", help="field=value")
     p = sub.add_parser("sent"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
     p = sub.add_parser("statement"); p.add_argument("account", type=int, help="id of your bank account")
     p.add_argument("file", help="JSON, or -")
@@ -1929,6 +1999,10 @@ def main(argv=None):
                 path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
                 path.write_text(render_invoice(conn, a.id))
                 out = {"file": str(path)}
+            elif a.cmd == "show":
+                out = show_invoice(conn, a.id)
+            elif a.cmd == "einvoice":
+                out = set_e_invoice(conn, a.id, parse_changes(a.changes), a.actor)
             elif a.cmd == "sent":
                 out = mark_sent(conn, a.id, a.to, a.actor)
             elif a.cmd == "statement":

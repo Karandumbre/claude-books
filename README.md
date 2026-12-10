@@ -118,6 +118,13 @@ sales and purchases go in each box with your country's rules, and `books.py vatr
 taxable amount and tax per box, reverse charge counted on both sides, and the amount to pay or reclaim. Anything
 that fits no box, or is in another currency, is listed rather than left out.
 
+## E-invoicing in India: IRN and e-way bills
+
+For businesses that must register invoices with the IRP, Claude builds the e-invoice JSON from an issued invoice
+(checking the current schema), you upload it, and Claude saves the IRN, acknowledgement and signed QR code the
+portal returns. They print on the invoice with the QR code, as does an e-way bill number. Nothing here logs in to
+a government portal.
+
 ## Tax rules for any country
 
 There are no built-in country packs. At setup Claude asks about your tax situation (registered or not, which scheme,
@@ -162,8 +169,8 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 ## What it does not do
 
-It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Credit notes and e-invoice formats
-(Peppol, India's IRN) are not supported yet. It keeps a double-entry ledger with profit and loss and a balance
+It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Credit notes and Peppol e-invoices are not
+supported yet, and India's e-invoices are uploaded by you (no direct portal connection). It keeps a double-entry ledger with profit and loss and a balance
 sheet and prepares tax return data, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
 handle several companies. Statement matching needs the same currency on both sides (no FX), and lines
 are not fetched from the bank automatically. Line items cannot be edited in the dashboard

@@ -247,6 +247,33 @@ When the user asks you to invoice a customer:
 Issued invoices cannot be edited. A mistake is fixed by voiding it in the dashboard and issuing a new one
 (credit notes are not supported yet).
 
+## E-invoicing (India: IRN and e-way bills)
+
+Some countries need an invoice registered with the tax authority before it is valid. In India, businesses
+above the turnover limit must get an IRN from the Invoice Registration Portal (IRP) for B2B invoices, exports
+and credit notes. Check the current limit and deadlines (they change) and whether this company is covered.
+
+1. Issue the invoice as usual (a person issues it). Then `books.py show ID` gives everything for the upload:
+   the invoice, lines with HSN code, unit and rate, tax per rate and per part, our company and the customer.
+2. Research the current e-invoice JSON schema (INV-01) and its validation rules on the official IRP / NIC
+   pages, and build the JSON from `show` only: document type, number and date, seller and buyer GSTIN, legal
+   name, address with PIN and state code, place of supply, each item (service or goods by HSN, quantity,
+   unit code, price, taxable value, GST rate and tax amounts) and the totals. Check your item totals add up
+   to the invoice totals. Missing details (a PIN, the customer's state code, a unit) mean asking the user,
+   and fixing the contact or a new draft, not guessing. Write it next to the database, e.g.
+   `books/e-invoices/SGT-2026-27-0001.json`, and save what you learned about the schema in the India rules.
+3. The user (or their GST software) uploads it to the IRP. Nothing here calls the portal.
+4. Save what the IRP returns: `books.py einvoice ID irn=<Irn> ack_no=<AckNo> ack_date="<AckDt>"
+   signed_qr=<SignedQRCode>`. The printed invoice must show the QR code: make a PNG of the SignedQRCode
+   text with any QR tool available (for example Python's `qrcode` package in a temporary virtual
+   environment, or `qrencode`), check it is not truncated, and add `qr_image=<file.png>`. It is stored in
+   the database and printed with the IRN and acknowledgement.
+5. E-way bill: when goods worth more than the limit are moved (check the current limit and rules), the user
+   generates it on the e-way bill portal or with the IRN. Save it with `books.py einvoice ID ewb_no=...
+   ewb_date="..." ewb_valid_until="..."`; it prints on the invoice.
+6. An IRN can be cancelled only within the portal's time limit. If the user cancels one, void the invoice
+   here too and say so; never reuse its number.
+
 ## Bank statements and matching payments
 
 When the user gives you a bank statement (CSV export, PDF, MT940 or CAMT file, or a screenshot):
@@ -383,6 +410,7 @@ Prepare returns for the bookkeeper or accountant to check and file. Never file o
 - Do not write to the database with your own SQL. Use `books.py` commands so every change is logged.
 - Do not record a payment unless the user tells you it was paid (amount and date, or "paid in full today").
   Do not match or ignore bank lines unless the user tells you to; suggest, and let them confirm.
+- Do not register e-invoices or generate e-way bills yourself, and never type portal credentials.
 - Do not file tax returns or upload anything to a tax portal; prepare them for a person to check and file.
 - Do not approve journal entries. There is no command for it: a person approves them in the dashboard.
 - Do not send an invoice or any email without the user's explicit OK for that recipient and message.

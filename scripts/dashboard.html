@@ -579,7 +579,11 @@ function ownInvoiceHtml(d) {
   const mail = i.party_email ? `mailto:${encodeURIComponent(i.party_email)}?subject=${encodeURIComponent(`Invoice ${i.number} from ${co}`)}` +
     `&body=${encodeURIComponent(`Hello,\n\nPlease find attached invoice ${i.number} for ${money(i.total_cents, i.currency)}` +
     `${i.due_date ? `, due ${i.due_date}` : ""}.\n\nKind regards,\n${co}`)}` : "";
-  return `<p style="margin:8px 0">${i.status === "rejected" ? "Void." : `Issued ${esc(i.issue_date)}${i.due_date ? `, due ${esc(i.due_date)}` : ""}.`}
+  const ei = i.e_invoice ? JSON.parse(i.e_invoice) : {};
+  return `${ei.irn || ei.ewb_no ? `<div class="bank">${ei.irn ? `IRN <span class="num-id" style="word-break:break-all">${esc(ei.irn)}</span>
+      <br>Ack ${esc(ei.ack_no)}${ei.ack_date ? " · " + esc(ei.ack_date) : ""}${ei.qr_image ? "" : ` · <span class="flag">QR image not saved</span>`}` : ""}
+      ${ei.ewb_no ? `${ei.irn ? "<br>" : ""}E-way bill ${esc(ei.ewb_no)}${ei.ewb_valid_until ? " · valid until " + esc(ei.ewb_valid_until) : ""}` : ""}</div>` : ""}
+    <p style="margin:8px 0">${i.status === "rejected" ? "Void." : `Issued ${esc(i.issue_date)}${i.due_date ? `, due ${esc(i.due_date)}` : ""}.`}
       ${i.sent_at ? `Sent to ${esc(i.sent_to)} on ${esc(i.sent_at)} (UTC).` : "Not sent yet."}</p>
     <div class="actions">
       <a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Print / save as PDF</a>
