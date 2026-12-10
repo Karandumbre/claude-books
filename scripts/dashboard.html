@@ -77,6 +77,7 @@
     <button role="tab" data-tab="all">All invoices</button>
     <button role="tab" data-tab="bank">Bank <span class="count" id="bank-count" hidden></span></button>
     <button role="tab" data-tab="reports">Reports</button>
+    <button role="tab" data-tab="ledger">Ledger <span class="count" id="journal-count" hidden></span></button>
     <button role="tab" data-tab="contacts">Contacts</button>
     <button role="tab" data-tab="activity">Activity</button>
     <button role="tab" data-tab="settings">Settings</button>
@@ -108,6 +109,10 @@ const money = (c, cur) => {
   catch { return dec(c) + " " + esc(cur); }
 };
 const today = () => new Date().toLocaleDateString("en-CA");
+// Accounts an invoice or bank line can go to; control and bank accounts are posted automatically.
+const postable = () => (state.accounts || []).filter(a => !["1100", "1200", "2000", "2100"].includes(a.code) && !a.code.startsWith("BANK-"));
+const accountSelect = (name, value, blank) => `<select name="${name}"><option value="">${esc(blank)}</option>
+  ${postable().map(a => `<option value="${esc(a.code)}"${a.code === value ? " selected" : ""}>${esc(a.code)} ${esc(a.name)}</option>`).join("")}</select>`;
 
 function toast(msg, err) {
   const t = $("#toast");
@@ -197,6 +202,61 @@ const tabs = {
       <h2>Invoiced by month</h2>${monthTable(s.monthly_billed, "billed_cents", "Total")}
       <p class="bar">Only approved invoices count in reports.</p>`;
   },
+  async ledger() {
+    const p = state.period ||= { from: `${new Date().getFullYear()}-01-01`, to: today() };
+    const [journals, accounts, pl, bs, tb] = await Promise.all([api("/api/journals"), api("/api/accounts"),
+      api(`/api/reports/pl?from=${p.from}&to=${p.to}`), api(`/api/reports/bs?to=${p.to}`), api(`/api/reports/trial?to=${p.to}`)]);
+    state.accounts = accounts;
+    const acctLink = code => code ? `<button class="link" data-account="${esc(code)}">${esc(code)}</button>` : "";
+    const rowsOf = (rows, cur) => rows.map(r => `<tr><td>${acctLink(r.code)}</td><td>${esc(r.name)}</td>
+      <td class="num">${money(r.balance_cents, cur)}</td></tr>`).join("");
+    const total = (label, cents, cur) => `<tr><td></td><td><strong>${label}</strong></td><td class="num"><strong>${money(cents, cur)}</strong></td></tr>`;
+    const head = t => `<tr><th colspan="3">${t}</th></tr>`;
+    const table = body => `<div class="table-wrap" style="margin-bottom:12px"><table><tbody>${body}</tbody></table></div>`;
+    const plHtml = Object.entries(pl.currencies).map(([cur, c]) => table(
+      head(`Income · ${esc(cur)}`) + rowsOf(c.income, cur) + total("Total income", c.income_cents, cur) +
+      head("Expenses") + rowsOf(c.expense, cur) + total("Total expenses", c.expense_cents, cur) +
+      total(c.profit_cents >= 0 ? "Profit" : "Loss", c.profit_cents, cur))).join("") || `<div class="empty">Nothing in this period.</div>`;
+    const bsHtml = Object.entries(bs.currencies).map(([cur, c]) => (c.balanced ? "" :
+      `<div class="flags">⚠ ${esc(cur)} does not balance. Please report this as a bug.</div>`) + table(
+      head(`Assets · ${esc(cur)}`) + rowsOf(c.asset, cur) + total("Total assets", c.asset_cents, cur) +
+      head("Liabilities") + rowsOf(c.liability, cur) + total("Total liabilities", c.liability_cents, cur) +
+      head("Equity") + rowsOf(c.equity, cur) + total("Total liabilities and equity", c.liability_cents + c.equity_cents, cur))).join("")
+      || `<div class="empty">No approved entries yet.</div>`;
+    const tbHtml = Object.entries(tb.currencies).map(([cur, c]) => table(
+      `<tr><th>Account</th><th></th><th class="num">Debit</th><th class="num">Credit</th></tr>` +
+      c.accounts.map(r => `<tr><td>${acctLink(r.code)}</td><td>${esc(r.name)}</td><td class="num">${r.debit_cents ? money(r.debit_cents, cur) : ""}</td>
+        <td class="num">${r.credit_cents ? money(r.credit_cents, cur) : ""}</td></tr>`).join("") +
+      `<tr><td></td><td><strong>Total ${esc(cur)}</strong></td><td class="num"><strong>${money(c.debit_cents, cur)}</strong></td>
+        <td class="num"><strong>${money(c.credit_cents, cur)}</strong></td></tr>`)).join("");
+    return `<div class="bar">Double-entry books, worked out from approved invoices, payments, bank lines and approved journal entries.
+      Each currency is reported on its own.</div>
+      ${journals.length ? `<h2>Journal entries to approve</h2>${journals.map(j => `<div class="bank">
+        <div style="display:flex;justify-content:space-between;gap:8px"><strong>${esc(j.entry_date)} · ${esc(j.memo)}</strong>
+          <span class="bar" style="margin:0">drafted by ${esc(j.created_by)}</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Account</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>
+        ${j.lines.map(l => `<tr><td>${esc(l.account_code)} ${esc(l.account_name)}${l.memo ? ` · ${esc(l.memo)}` : ""}</td>
+          <td class="num">${l.amount_cents > 0 ? money(l.amount_cents, l.currency) : ""}</td>
+          <td class="num">${l.amount_cents < 0 ? money(-l.amount_cents, l.currency) : ""}</td></tr>`).join("")}</tbody></table></div>
+        <div class="actions"><button class="btn primary" data-journal="${j.id}" data-jstatus="approved">Approve</button>
+          <button class="btn danger" data-journal="${j.id}" data-jstatus="rejected">Reject</button></div></div>`).join("")}` : ""}
+      <form class="bar" id="period" style="flex-wrap:wrap">
+        <label>From<input type="date" name="from" value="${esc(p.from)}" required></label>
+        <label>To<input type="date" name="to" value="${esc(p.to)}" required></label>
+        <button class="btn" type="submit" style="align-self:end">Show</button></form>
+      <h2>Profit and loss · ${esc(p.from)} to ${esc(p.to)}</h2>${plHtml}
+      <h2>Balance sheet · ${esc(p.to)}</h2>${bsHtml}
+      <details><summary>Trial balance · ${esc(p.to)}</summary>${tbHtml || `<div class="empty">No approved entries yet.</div>`}</details>
+      <h2>Chart of accounts</h2>
+      <div class="table-wrap"><table><thead><tr><th>Code</th><th>Name</th><th>Type</th><th class="num">Entries</th></tr></thead><tbody>
+        ${accounts.map(a => `<tr><td>${acctLink(a.code)}</td><td>${esc(a.name)}</td><td>${esc(a.type)}${a.system ? " · system" : ""}</td>
+          <td class="num">${a.entries}</td></tr>`).join("")}</tbody></table></div>
+      <form class="grid panel" id="account-form" style="margin-top:12px">
+        <label>Code (new, or existing to rename)<input name="code" required></label>
+        <label>Type<select name="type">${["asset", "liability", "equity", "income", "expense"].map(t => `<option>${t}</option>`).join("")}</select></label>
+        <label class="wide">Name<input name="name" required></label>
+        <div class="actions wide"><button class="btn" type="submit">Save account</button></div></form>`;
+  },
   async contacts() {
     const rows = await api("/api/contacts");
     return `<div class="bar">Customers and vendors. Claude adds them from invoices; you can add or correct them here.
@@ -261,6 +321,8 @@ async function render() {
     const c = $("#review-count"); c.textContent = review.length; c.hidden = !review.length;
     const open = await api("/api/transactions");
     const b = $("#bank-count"); b.textContent = open.length; b.hidden = !open.length;
+    const js = await api("/api/journals");
+    const jc = $("#journal-count"); jc.textContent = js.length; jc.hidden = !js.length;
   } catch (e) { $("#view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 
@@ -269,6 +331,7 @@ async function render() {
 async function openInvoice(id) {
   state.id = id;
   state.contacts = await api("/api/contacts").catch(() => []);
+  state.accounts = await api("/api/accounts").catch(() => []);
   try { renderDetail(await api(`/api/invoices/${id}`)); render(); } catch (e) { toast(e.message, true); }
 }
 
@@ -303,6 +366,8 @@ function renderDetail(d) {
       ${field("tax", "Tax", dec(i.tax_cents), "number")}
       ${field("total", "Total", dec(i.total_cents), "number")}
       ${field("currency", "Currency", i.currency)}
+      <label class="wide">Ledger account (amount before tax)${accountSelect("account", i.account_code,
+        i.kind === "payable" ? "5000 Purchases and expenses (default)" : "4000 Sales (default)")}</label>
       <label class="wide">Notes<textarea name="notes">${esc(i.notes)}</textarea></label>
       <div class="actions wide"><button class="btn" type="submit">Save changes</button></div>
     </form>
@@ -562,6 +627,7 @@ const txnPill = t => `<span class="pill ${{ matched: "approved", partial: "parti
 
 async function openTxn(id) {
   state.txn = id; state.id = state.contact = null;
+  state.accounts = await api("/api/accounts").catch(() => []);
   try { renderTxn(await api(`/api/transactions/${id}`)); render(); } catch (e) { toast(e.message, true); }
 }
 
@@ -579,7 +645,7 @@ async function renderTxn(d) {
       ${esc([t.description, t.reference].filter(Boolean).join(" · "))}</p>
     <p class="bar" style="display:block">Account <span class="num-id">${groupIban(t.account)}</span>${t.bank_name ? " · " + esc(t.bank_name) : ""}
       ${t.statement_file ? ` · from ${esc(t.statement_file)}` : ""}</p>
-    ${t.state === "ignored" ? `<div class="flags">Ignored by ${esc(t.ignored_by)}: ${esc(t.ignored_note)}</div>
+    ${t.state === "ignored" ? `<div class="flags">Ignored by ${esc(t.ignored_by)}: ${esc(t.ignored_note)} · account ${esc(t.account_code || "1900")}</div>
       <div class="actions"><button class="btn" id="unignore">Undo ignore</button></div>` : ""}
 
     ${d.payments.length ? `<h2>Matched to</h2><div class="table-wrap"><table><tbody>${d.payments.map(p => `<tr>
@@ -605,17 +671,39 @@ async function renderTxn(d) {
         <div class="actions wide"><button class="btn" type="submit">Match</button></div></form>` : ""}
       <form class="grid" id="ignore" style="margin-top:12px">
         <label class="wide">Pays no invoice? Say what it is<input name="note" required placeholder="e.g. bank fee, transfer between own accounts"></label>
+        <label class="wide">Ledger account${accountSelect("account", "", "1900 Suspense (default; use it for transfers between your own accounts)")}</label>
         <div class="actions wide"><button class="btn" type="submit">Ignore line</button></div></form>` : ""}`;
   $("#close").onclick = closePanel;
   const post = (path, body, msg) => write(`/api/transactions/${t.id}/${path}`, body, msg, renderTxn);
   aside.querySelectorAll("[data-match]").forEach(b => b.onclick = () => post("match", { invoice_id: b.dataset.match }, "Matched"));
   if ($("#match")) $("#match").onsubmit = e => { e.preventDefault(); post("match", Object.fromEntries(new FormData(e.target)), "Matched"); };
-  if ($("#ignore")) $("#ignore").onsubmit = e => { e.preventDefault(); post("ignore", { note: e.target.note.value }, "Line ignored"); };
+  if ($("#ignore")) $("#ignore").onsubmit = e => { e.preventDefault(); post("ignore", { note: e.target.note.value, account: e.target.account.value }, "Line ignored"); };
   if ($("#unignore")) $("#unignore").onclick = () => post("ignore", { note: "" }, "Ignore undone");
   aside.querySelectorAll("[data-del-payment]").forEach(b => b.onclick = () => {
     if (confirm("Unmatch? The payment is removed from the invoice and stays in the history log."))
       write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Unmatched", () => openTxn(t.id));
   });
+}
+
+// ---------- ledger account panel ----------
+
+async function openAccount(code) {
+  const p = state.period || {}, aside = $("#detail");
+  state.id = state.contact = state.txn = null;
+  try {
+    const rows = await api(`/api/ledger?account=${encodeURIComponent(code)}&from=${p.from || ""}&to=${p.to || ""}`);
+    const a = (state.accounts || []).find(x => x.code === code) || { code, name: "" };
+    showPanel();
+    aside.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+        <strong>${esc(a.code)} ${esc(a.name)}</strong><button class="btn" id="close" aria-label="Close details">✕</button></div>
+      <p class="bar">${p.from ? `${esc(p.from)} to ${esc(p.to)}` : "All dates"} · ${rows.length} entries</p>
+      ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>From</th><th>Memo</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${esc(r.entry_date)}</td><td>${esc(r.source)}</td><td style="white-space:normal">${esc(r.memo)}</td>
+        <td class="num">${r.amount_cents > 0 ? money(r.amount_cents, r.currency) : ""}</td>
+        <td class="num">${r.amount_cents < 0 ? money(-r.amount_cents, r.currency) : ""}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">No entries.</div>`}`;
+    $("#close").onclick = closePanel;
+  } catch (e) { toast(e.message, true); }
 }
 
 // ---------- contact panel ----------
@@ -669,6 +757,11 @@ $("#view-wrap").addEventListener("click", e => {
   if (go) { state.tab = localStorage.tab = go.dataset.goto; return render(); }
   if (e.target.id === "new-contact") return openContact(null);
   if (e.target.id === "new-invoice") return newDraft();
+  const jb = e.target.closest("[data-journal]");
+  if (jb) return write(`/api/journals/${jb.dataset.journal}/status`, { status: jb.dataset.jstatus },
+    jb.dataset.jstatus === "approved" ? "Journal approved" : "Journal rejected", () => {});
+  const acct = e.target.closest("[data-account]");
+  if (acct) return openAccount(acct.dataset.account);
   const contact = e.target.closest("[data-contact]");
   if (contact) return openContact(Number(contact.dataset.contact));
   const txn = e.target.closest("[data-txn]");
@@ -687,6 +780,14 @@ $("#detail").addEventListener("click", e => {  // links inside the side panel
   if (row) openInvoice(Number(row.dataset.id));
 });
 $("#view").addEventListener("submit", e => {
+  if (e.target.id === "period") {
+    e.preventDefault(); state.period = Object.fromEntries(new FormData(e.target)); return render();
+  }
+  if (e.target.id === "account-form") {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    return write("/api/accounts", { code: f.code, fields: { name: f.name, type: f.type } }, "Account saved", () => {});
+  }
   if (e.target.id !== "company") return;
   e.preventDefault();
   write("/api/company", { fields: Object.fromEntries(new FormData(e.target)) }, "Company saved", () => {});

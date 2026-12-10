@@ -85,6 +85,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.list_txns(conn, q.get("all") != "1"))
             if m := re.fullmatch(r"/api/transactions/(\d+)", path):
                 return self.send(200, books.get_txn_detail(conn, int(m[1])))
+            if path == "/api/accounts":
+                return self.send(200, books.list_accounts(conn))
+            if path == "/api/journals":
+                return self.send(200, books.list_journals(conn, q.get("all") != "1"))
+            if path == "/api/ledger":
+                return self.send(200, books.ledger_entries(conn, q.get("from"), q.get("to"), q.get("account")))
+            if path == "/api/reports/pl":
+                return self.send(200, books.profit_loss(conn, q.get("from"), q.get("to")))
+            if path == "/api/reports/bs":
+                return self.send(200, books.balance_sheet(conn, q.get("to")))
+            if path == "/api/reports/trial":
+                return self.send(200, books.trial_balance(conn, q.get("to")))
             if m := re.fullmatch(r"/invoices/(\d+)/print", path):
                 return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8")
             if path.startswith("/files/"):
@@ -164,7 +176,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("invoice: choose one")
                 return self.send(200, books.match_txn(conn, int(m[1]), int(body["invoice_id"]), body.get("amount"), actor))
             if m := re.fullmatch(r"/api/transactions/(\d+)/ignore", path):
-                return self.send(200, books.set_txn_ignored(conn, int(m[1]), body.get("note"), actor))
+                return self.send(200, books.set_txn_ignored(conn, int(m[1]), body.get("note"), actor, body.get("account")))
+            if path == "/api/accounts":
+                return self.send(200, books.save_account(conn, body.get("code"), body.get("fields") or {}, actor))
+            if m := re.fullmatch(r"/api/journals/(\d+)/status", path):
+                return self.send(200, books.set_journal_status(conn, int(m[1]), body.get("status"), actor))
             if m := re.fullmatch(r"/api/payments/(\d+)/delete", path):
                 row = books.delete_payment(conn, int(m[1]), actor)
                 return self.send(200, books.get_invoice(conn, row["id"]))

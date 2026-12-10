@@ -21,7 +21,11 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py statement ACCOUNT_ID statement.json   (import bank statement lines for one of your accounts)
   books.py txns [--all]                          (unmatched lines, each with suggested invoices)
   books.py match TXN_ID INVOICE_ID [--amount]    (record the line as payment of the invoice)
-  books.py ignore TXN_ID --note "bank fee" | ignore TXN_ID --undo
+  books.py ignore TXN_ID --note "bank fee" [--account 6100] | ignore TXN_ID --undo
+  books.py accounts | account CODE field=value ...   (chart of accounts: list, or add / rename one)
+  books.py journal entry.json | journals [--all]     (draft a journal entry; a person approves it)
+  books.py ledger [--from] [--to] [--account CODE]   (the double-entry ledger)
+  books.py report trial|pl|bs [--from] [--to]        (trial balance, profit and loss, balance sheet)
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
@@ -40,7 +44,7 @@ SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
-            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split")
+            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account")
 ROLES = ("customer", "vendor", "both")
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
                   "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no")
@@ -48,6 +52,9 @@ CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
                   "payment_terms_days", "currency", "notes")
 BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
+ACCOUNT_TYPES = ("asset", "liability", "equity", "income", "expense")
+CONTROL_ACCOUNTS = ("1100", "1200", "2000", "2100")  # the ledger view posts these itself
+CREDIT_TYPES = ("liability", "equity", "income")     # balances shown as credit amounts
 TXN_FIELDS = ("date", "amount", "currency", "counterparty", "counterparty_iban", "description", "reference", "bank_ref")
 
 # Columns added after the first release. schema.sql creates new databases complete;
@@ -58,11 +65,13 @@ NEW_COLUMNS = {
                 ("currency", "TEXT"), ("notes", "TEXT")],
     "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
-                 ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT")],
+                 ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT"),
+                 ("account_code", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT")],
     "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
+    "bank_transactions": [("account_code", "TEXT")],
 }
 
 
@@ -85,14 +94,17 @@ def connect(db, readonly=False):
         db.parent.mkdir(parents=True, exist_ok=True)
         files_dir(db).mkdir(exist_ok=True)
         conn = sqlite3.connect(db)
+        # Each under a write lock: dashboard requests connect in parallel, and two rebuilding
+        # the views at once fail with "view already exists".
         migrate(conn)
-        conn.executescript(SCHEMA.read_text())
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA.read_text() + "\nCOMMIT;")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
 def migrate(conn):
+    conn.execute("BEGIN IMMEDIATE")  # re-read the columns under the lock, so two connections never add one twice
     for table, columns in NEW_COLUMNS.items():
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if not have:
@@ -266,6 +278,7 @@ def ingest(conn, data, actor="claude"):
     bank = check(lambda: clean_bank(seller_bank, "seller.bank.")) if seller_bank else None
     tax_checks = check(lambda: clean_checks(data.get("checks") or [])) or []
     scenario = str(data.get("tax_scenario") or "").strip() or None
+    account = check(lambda: posting_account(conn, data.get("account")))
     number = str(data.get("number") or "").strip()
     if not number:
         errors.append("number: required")
@@ -316,9 +329,10 @@ def ingest(conn, data, actor="claude"):
             raise ValueError(f"duplicate: {kind} {number} from {party} already exists as invoice id {dup[0]}")
         cur = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency,
-                 subtotal_cents, tax_cents, total_cents, source_file, notes, side_check)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check))
+                 subtotal_cents, tax_cents, total_cents, source_file, notes, side_check, account_code)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check,
+             account))
         inv_id = cur.lastrowid
         conn.executemany(
             "INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents) VALUES (?,?,?,?,?)",
@@ -366,6 +380,8 @@ def update_invoice(conn, inv_id, fields, actor):
                 raise ValueError("issue_date: required")
         elif key == "currency":
             new, old, col = to_currency(value), before["currency"], "currency"
+        elif key == "account":
+            new, old, col = posting_account(conn, value), before["account_code"], "account_code"
         elif key == "tax_split":
             if before["issue_state"] != "draft":
                 raise ValueError("tax_split: only on drafts; recorded invoices keep the tax they show")
@@ -1167,18 +1183,243 @@ def match_txn(conn, txn_id, inv_id, amount=None, actor="claude"):
     return get_txn_detail(conn, txn_id)
 
 
-def set_txn_ignored(conn, txn_id, note, actor):
-    """Mark a line as paying no invoice (bank fee, own transfer, salary), or undo that with no note."""
+def set_txn_ignored(conn, txn_id, note, actor, account=None):
+    """Mark a line as paying no invoice (bank fee, own transfer, salary), or undo that with no note.
+    account is the ledger account it goes to (e.g. bank fees); without one it stays in 1900 Suspense."""
     actor = to_actor(actor)
     t = get_txn(conn, txn_id)
     note = str(note or "").strip() or None
+    account = posting_account(conn, account) if note else None
     if note and t["state"] == "matched":
         raise ValueError("this line is fully matched; remove its payments first")
     with conn:
-        conn.execute("UPDATE bank_transactions SET ignored_note = ?, ignored_by = ? WHERE id = ?",
-                     (note, note and actor, txn_id))
-        log(conn, actor, None, "bank line ignored" if note else "bank line un-ignored", {"bank_txn_id": txn_id, "note": note})
+        conn.execute("UPDATE bank_transactions SET ignored_note = ?, ignored_by = ?, account_code = ? WHERE id = ?",
+                     (note, note and actor, account, txn_id))
+        log(conn, actor, None, "bank line ignored" if note else "bank line un-ignored",
+            {"bank_txn_id": txn_id, "note": note, "account": account})
     return get_txn_detail(conn, txn_id)
+
+
+# ---------- ledger: chart of accounts, journals, reports ----------
+# The ledger itself is the `ledger` view in schema.sql, worked out from approved invoices, payments,
+# bank lines and approved journals, so it always balances and never needs re-posting.
+
+def get_account(conn, code):
+    row = conn.execute("SELECT * FROM chart WHERE code = ?", (str(code or "").strip(),)).fetchone()
+    if not row:
+        raise ValueError(f"account: no account {code!r} in the chart of accounts (books.py accounts)")
+    return dict(row)
+
+
+def posting_account(conn, code):
+    """An account an invoice or bank line may be posted to: not a bank or a control account. None = default."""
+    if code is None or str(code).strip() == "":
+        return None
+    acct = get_account(conn, code)
+    if acct["code"] in CONTROL_ACCOUNTS or acct["code"].startswith("BANK-"):
+        raise ValueError(f"account: {acct['code']} {acct['name']} is posted automatically; choose an income, "
+                         "expense or other account")
+    return acct["code"]
+
+
+def list_accounts(conn):
+    return [dict(r) for r in conn.execute(
+        """SELECT c.*, (SELECT COUNT(*) FROM ledger l WHERE l.account_code = c.code) AS entries
+           FROM chart c ORDER BY c.code""")]
+
+
+def save_account(conn, code, fields, actor):
+    """Add an account, or rename / retype one. Codes never change; system accounts keep their type."""
+    actor = to_actor(actor)
+    code = str(code or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,19}", code) or code.upper().startswith("BANK-"):
+        raise ValueError("code: letters, digits, dots or dashes, up to 20 (BANK- is reserved for bank accounts)")
+    unknown = set(fields) - {"name", "type"}
+    if unknown:
+        raise ValueError(f"cannot set: {', '.join(sorted(unknown))} (allowed: name, type)")
+    old = conn.execute("SELECT * FROM ledger_accounts WHERE code = ?", (code,)).fetchone()
+    name = str(fields.get("name") or (old and old["name"]) or "").strip()
+    typ = str(fields.get("type") or (old and old["type"]) or "").strip().lower()
+    if not name:
+        raise ValueError("name: required")
+    if typ not in ACCOUNT_TYPES:
+        raise ValueError(f"type: one of {', '.join(ACCOUNT_TYPES)}")
+    if old and old["system"] and typ != old["type"]:
+        raise ValueError(f"{code} is a system account; its type stays {old['type']}")
+    with conn:
+        conn.execute("""INSERT INTO ledger_accounts(code, name, type) VALUES (?,?,?)
+                        ON CONFLICT(code) DO UPDATE SET name = excluded.name, type = excluded.type""", (code, name, typ))
+        log(conn, actor, None, "account edited" if old else "account added",
+            {"code": code, "name": name, "type": typ, **({"was": dict(old)} if old else {})})
+    return get_account(conn, code)
+
+
+def get_journal(conn, journal_id):
+    j = conn.execute("SELECT * FROM journals WHERE id = ?", (journal_id,)).fetchone()
+    if not j:
+        raise LookupError(f"no journal {journal_id}")
+    lines = [dict(r) for r in conn.execute(
+        """SELECT l.*, c.name AS account_name FROM journal_lines l LEFT JOIN chart c ON c.code = l.account_code
+           WHERE journal_id = ? ORDER BY l.id""", (journal_id,))]
+    return {**dict(j), "lines": lines}
+
+
+def list_journals(conn, open_only=True):
+    sql = "SELECT id FROM journals" + (" WHERE status = 'needs_review'" if open_only else "") + " ORDER BY entry_date DESC, id DESC"
+    return [get_journal(conn, r[0]) for r in conn.execute(sql).fetchall()]
+
+
+def create_journal(conn, data, actor="claude"):
+    """Draft a journal entry: {"date", "memo", "currency", "lines": [{"account", "debit" | "credit", "memo"}]}.
+    It must balance. It counts in the ledger only once a person approves it."""
+    actor = to_actor(actor)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    errors = []
+
+    def check(fn):
+        try:
+            return fn()
+        except ValueError as e:
+            errors.append(str(e))
+
+    entry_date = check(lambda: to_date(data.get("date"), "date"))
+    if entry_date is None and not errors:
+        errors.append("date: required")
+    memo = str(data.get("memo") or "").strip()
+    if not memo:
+        errors.append("memo: required, say what the entry is for")
+    currency = check(lambda: to_currency(data.get("currency") or (get_company(conn) or {}).get("base_currency")))
+    rows = []
+    lines = data.get("lines")
+    if not isinstance(lines, list) or len(lines) < 2:
+        errors.append("lines: at least two, each {\"account\": ..., \"debit\": ...} or {\"account\": ..., \"credit\": ...}")
+        lines = []
+    for n, line in enumerate(lines, 1):
+        f = f"lines[{n}]"
+        if not isinstance(line, dict):
+            errors.append(f"{f}: expected an object")
+            continue
+        acct = check(lambda: get_account(conn, line.get("account")))
+        debit = check(lambda: to_cents(line.get("debit"), f"{f}.debit"))
+        credit = check(lambda: to_cents(line.get("credit"), f"{f}.credit"))
+        if (debit is None) == (credit is None):
+            errors.append(f"{f}: give either debit or credit")
+            continue
+        amount = debit if debit is not None else -credit
+        if amount == 0 or (debit is not None and debit < 0) or (credit is not None and credit < 0):
+            errors.append(f"{f}: amount must be more than zero")
+            continue
+        if acct:
+            rows.append((acct["code"], amount, str(line.get("memo") or "").strip() or None))
+    if not errors and sum(r[1] for r in rows) != 0:
+        d = sum(r[1] for r in rows if r[1] > 0); c = -sum(r[1] for r in rows if r[1] < 0)
+        errors.append(f"does not balance: debits {Decimal(d) / 100} and credits {Decimal(c) / 100}")
+    if errors:
+        raise ValueError("journal not saved:\n  " + "\n  ".join(errors))
+    with conn:
+        jid = conn.execute("INSERT INTO journals(entry_date, memo, created_by) VALUES (?,?,?)",
+                           (entry_date, memo, actor)).lastrowid
+        conn.executemany("INSERT INTO journal_lines(journal_id, account_code, currency, amount_cents, memo) VALUES (?,?,?,?,?)",
+                         [(jid, code, currency, amount, m) for code, amount, m in rows])
+        log(conn, actor, None, "journal drafted", {"journal_id": jid, "memo": memo})
+    return get_journal(conn, jid)
+
+
+def set_journal_status(conn, journal_id, status, actor):
+    """Only a person approves or rejects a journal. An approved one can still be rejected (it then drops out)."""
+    actor = to_actor(actor)
+    if actor.lower() == "claude":
+        raise ValueError("only a person can approve or reject a journal entry")
+    if status not in ("approved", "rejected"):
+        raise ValueError("status: approved or rejected")
+    j = get_journal(conn, journal_id)
+    if j["status"] == "rejected":
+        raise ValueError("this journal was rejected; draft a new one")
+    if j["status"] != status:
+        with conn:
+            conn.execute("UPDATE journals SET status = ?, approved_by = ? WHERE id = ?",
+                         (status, actor if status == "approved" else j["approved_by"], journal_id))
+            log(conn, actor, None, f"journal {status}", {"journal_id": journal_id, "from": j["status"]})
+    return get_journal(conn, journal_id)
+
+
+def period(start=None, end=None):
+    start, end = to_date(start, "from"), to_date(end, "to")
+    if start and end and start > end:
+        raise ValueError("from: must be on or before to")
+    where, args = [], []
+    if start:
+        where.append("entry_date >= ?"); args.append(start)
+    if end:
+        where.append("entry_date <= ?"); args.append(end)
+    return where, args, start, end
+
+
+def ledger_entries(conn, start=None, end=None, account=None):
+    where, args, _, _ = period(start, end)
+    if account:
+        where.append("account_code = ?"); args.append(get_account(conn, account)["code"])
+    sql = "SELECT * FROM ledger" + (" WHERE " + " AND ".join(where) if where else "")
+    return [dict(r) for r in conn.execute(sql + " ORDER BY entry_date, source, source_id, account_code", args)]
+
+
+def account_balances(conn, start=None, end=None, types=None):
+    """Sum per account and currency. 'balance_cents' is shown the natural way: credits positive for
+    liabilities, equity and income."""
+    where, args, _, _ = period(start, end)
+    if types:
+        where.append(f"account_type IN ({','.join('?' * len(types))})"); args += list(types)
+    rows = conn.execute(
+        "SELECT account_code AS code, account_name AS name, account_type AS type, currency, SUM(amount_cents) AS net_cents "
+        "FROM ledger" + (" WHERE " + " AND ".join(where) if where else "") +
+        " GROUP BY 1, 2, 3, 4 HAVING SUM(amount_cents) <> 0 ORDER BY currency, code", args)
+    return [{**dict(r), "balance_cents": -r["net_cents"] if r["type"] in CREDIT_TYPES else r["net_cents"]} for r in rows]
+
+
+def trial_balance(conn, end=None):
+    _, _, _, end = period(None, end)
+    out = {}
+    for r in account_balances(conn, None, end):
+        cur = out.setdefault(r["currency"], {"accounts": [], "debit_cents": 0, "credit_cents": 0})
+        r["debit_cents"], r["credit_cents"] = max(r["net_cents"], 0), max(-r["net_cents"], 0)
+        cur["accounts"].append(r)
+        cur["debit_cents"] += r["debit_cents"]; cur["credit_cents"] += r["credit_cents"]
+    for cur in out.values():
+        cur["balanced"] = cur["debit_cents"] == cur["credit_cents"]
+    return {"to": end, "currencies": out}
+
+
+def profit_loss(conn, start=None, end=None):
+    _, _, start, end = period(start, end)
+    out = {}
+    for r in account_balances(conn, start, end, ("income", "expense")):
+        cur = out.setdefault(r["currency"], {"income": [], "expense": [], "income_cents": 0, "expense_cents": 0})
+        cur[r["type"]].append(r)
+        cur[r["type"] + "_cents"] += r["balance_cents"]
+    for cur in out.values():
+        cur["profit_cents"] = cur["income_cents"] - cur["expense_cents"]
+    return {"from": start, "to": end, "currencies": out}
+
+
+def balance_sheet(conn, end=None):
+    """Assets = liabilities + equity, per currency. Profit not yet closed to equity shows as its own line."""
+    _, _, _, end = period(None, end)
+    out = {}
+    for r in account_balances(conn, None, end):
+        cur = out.setdefault(r["currency"], {"asset": [], "liability": [], "equity": [], "profit_cents": 0})
+        if r["type"] in ("income", "expense"):
+            cur["profit_cents"] -= r["net_cents"]
+        else:
+            cur[r["type"]].append(r)
+    for cur in out.values():
+        if cur["profit_cents"]:
+            cur["equity"].append({"code": None, "name": "Profit to date (not yet closed)", "type": "equity",
+                                  "balance_cents": cur["profit_cents"]})
+        for t in ("asset", "liability", "equity"):
+            cur[t + "_cents"] = sum(r["balance_cents"] for r in cur[t])
+        cur["balanced"] = cur["asset_cents"] == cur["liability_cents"] + cur["equity_cents"]
+    return {"to": end, "currencies": out}
 
 
 # ---------- reads ----------
@@ -1280,6 +1521,16 @@ def main(argv=None):
     p = sub.add_parser("match"); p.add_argument("txn", type=int); p.add_argument("invoice", type=int); p.add_argument("--amount")
     p = sub.add_parser("ignore"); p.add_argument("txn", type=int)
     g = p.add_mutually_exclusive_group(required=True); g.add_argument("--note"); g.add_argument("--undo", action="store_true")
+    p.add_argument("--account", help="ledger account for the line, e.g. bank fees (default 1900 Suspense)")
+    sub.add_parser("accounts")
+    p = sub.add_parser("account"); p.add_argument("code"); p.add_argument("changes", nargs="+", help="name=... type=...")
+    p = sub.add_parser("journal"); p.add_argument("file", help="JSON, or -")
+    p = sub.add_parser("journals"); p.add_argument("--all", action="store_true", help="include approved and rejected")
+    # No journal approve command on purpose: a person approves journals, in the dashboard.
+    p = sub.add_parser("ledger"); p.add_argument("--from", dest="start"); p.add_argument("--to", dest="end")
+    p.add_argument("--account")
+    p = sub.add_parser("report"); p.add_argument("which", choices=["trial", "pl", "bs"])
+    p.add_argument("--from", dest="start"); p.add_argument("--to", dest="end")
     # No issue command on purpose: a person issues invoices, in the dashboard.
     # No approve/reject command on purpose: approval is the bookkeeper's job, in the dashboard.
     a = ap.parse_args(argv)
@@ -1356,7 +1607,24 @@ def main(argv=None):
             elif a.cmd == "match":
                 out = match_txn(conn, a.txn, a.invoice, a.amount, a.actor)
             elif a.cmd == "ignore":
-                out = set_txn_ignored(conn, a.txn, None if a.undo else a.note, a.actor)
+                out = set_txn_ignored(conn, a.txn, None if a.undo else a.note, a.actor, a.account)
+            elif a.cmd == "accounts":
+                out = list_accounts(conn)
+            elif a.cmd == "account":
+                out = save_account(conn, a.code, parse_changes(a.changes), a.actor)
+            elif a.cmd == "journal":
+                out = create_journal(conn, json.loads(read_input(a.file)), a.actor)
+            elif a.cmd == "journals":
+                out = list_journals(conn, not a.all)
+            elif a.cmd == "ledger":
+                out = ledger_entries(conn, a.start, a.end, a.account)
+            elif a.cmd == "report":
+                if a.which == "pl":
+                    out = profit_loss(conn, a.start, a.end)
+                elif a.start:
+                    raise ValueError("--from: only for pl; trial balance and balance sheet are as of --to")
+                else:
+                    out = (trial_balance if a.which == "trial" else balance_sheet)(conn, a.end)
             elif a.cmd == "taxcheck":
                 out = set_checks(conn, a.id, json.loads(read_input(a.file)), a.actor)
             elif a.cmd == "bank":

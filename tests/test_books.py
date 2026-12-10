@@ -484,7 +484,108 @@ class StatementTest(unittest.TestCase):
         self.assertEqual(cli(["--db", str(self.db), "ignore", str(txn), "--note", "rest is a deposit"]), 0)
 
 
+class LedgerTest(unittest.TestCase):
+    tearDown = BooksTest.tearDown
+
+    def setUp(self):
+        StatementTest.setUp(self)  # an approved USD bill of 1416.00 (tax 216.00) and a company bank account
+        self.bank = f"BANK-{self.acct}"
+        books.save_account(self.conn, "6100", {"name": "Bank fees", "type": "expense"}, "Karan")
+
+    def balances(self, **kw):
+        return {(r["code"], r["currency"]): r["balance_cents"] for r in books.account_balances(self.conn, **kw)}
+
+    def test_every_source_posts_balanced_entries(self):
+        sale = books.ingest(self.conn, {**SAMPLE, "seller": {"name": COMPANY["legal_name"], "tax_id": COMPANY["tax_id"]},
+                                        "buyer": {"name": "Fjord Data AS"}, "number": "S-1"})
+        books.set_status(self.conn, sale["id"], "approved", "Priya")
+        books.ingest(self.conn, {**SAMPLE, "number": "UNAPPROVED"})  # needs review: not in the ledger
+        books.import_statement(self.conn, self.acct, {"transactions": self.lines})
+        pay, fee, other = [t["id"] for t in reversed(books.list_txns(self.conn))]
+        books.match_txn(self.conn, pay, self.bill["id"], "1000", "Priya")  # part of the line
+        books.set_txn_ignored(self.conn, fee, "bank fee", "Priya", "6100")
+        books.add_payment(self.conn, sale["id"], "100", "2026-12-02", actor="Priya")  # not via the bank: cash
+        j = books.create_journal(self.conn, {"date": "2026-01-01", "memo": "Opening balance", "currency": "USD",
+                                             "lines": [{"account": self.bank, "debit": "5000"},
+                                                       {"account": "3000", "credit": "5000"}]})
+        self.assertEqual(self.balances().get(("3000", "USD")), None)  # not approved yet
+        books.set_journal_status(self.conn, j["id"], "approved", "Priya")
+
+        b = self.balances()
+        self.assertEqual(b[("2000", "USD")], 41600)            # bill 1416 - 1000 paid
+        self.assertEqual(b[("1100", "USD")], 131600)           # sale 1416 - 100 cash
+        self.assertEqual(b[("1200", "USD")], 21600)
+        self.assertEqual(b[("2100", "USD")], 21600)
+        self.assertEqual(b[("6100", "USD")], 250)
+        self.assertEqual(b[("1900", "USD")], 41850)            # unexplained: 416 left of the payment line + other fee
+        self.assertEqual(b[(self.bank, "USD")], 500000 - 141600 - 500)
+        self.assertEqual(b[("1000", "USD")], 10000)
+        tb = books.trial_balance(self.conn)["currencies"]["USD"]
+        self.assertTrue(tb["balanced"])
+        pl = books.profit_loss(self.conn)["currencies"]["USD"]
+        self.assertEqual((pl["income_cents"], pl["expense_cents"], pl["profit_cents"]), (120000, 120250, -250))
+        bs = books.balance_sheet(self.conn)["currencies"]["USD"]
+        self.assertTrue(bs["balanced"])
+        self.assertEqual(bs["equity"][-1]["balance_cents"], -250)  # profit to date
+
+    def test_periods(self):
+        books.import_statement(self.conn, self.acct, {"transactions": self.lines})
+        self.assertEqual(books.profit_loss(self.conn, "2027-01-01")["currencies"], {})
+        bs = books.balance_sheet(self.conn, self.bill["issue_date"])["currencies"]["USD"]
+        self.assertEqual(bs["liability_cents"], 141600)  # the bank lines come later
+        with self.assertRaisesRegex(ValueError, "on or before"):
+            books.profit_loss(self.conn, "2026-12-31", "2026-01-01")
+
+    def test_journal_must_balance_and_needs_a_person(self):
+        with self.assertRaisesRegex(ValueError, "does not balance"):
+            books.create_journal(self.conn, {"date": "2026-01-01", "memo": "x",
+                                             "lines": [{"account": "1000", "debit": "10"}, {"account": "3000", "credit": "9"}]})
+        with self.assertRaisesRegex(ValueError, "no account '9999'"):
+            books.create_journal(self.conn, {"date": "2026-01-01", "memo": "x",
+                                             "lines": [{"account": "9999", "debit": "10"}, {"account": "3000", "credit": "10"}]})
+        j = books.create_journal(self.conn, {"date": "2026-01-01", "memo": "x",
+                                             "lines": [{"account": "1000", "debit": "10"}, {"account": "3000", "credit": "10"}]})
+        with self.assertRaisesRegex(ValueError, "only a person"):
+            books.set_journal_status(self.conn, j["id"], "approved", "claude")
+        books.set_journal_status(self.conn, j["id"], "approved", "Priya")
+        books.set_journal_status(self.conn, j["id"], "rejected", "Priya")
+        self.assertNotIn(("1000", "EUR"), self.balances())
+
+    def test_accounts_on_invoices_and_chart_rules(self):
+        books.update_invoice(self.conn, self.bill["id"], {"account": "6100"}, "Priya")
+        b = self.balances()
+        self.assertEqual((b.get(("5000", "USD")), b[("6100", "USD")]), (None, 120000))
+        for code in ("1100", self.bank):
+            with self.assertRaisesRegex(ValueError, "posted automatically"):
+                books.update_invoice(self.conn, self.bill["id"], {"account": code}, "Priya")
+        with self.assertRaisesRegex(ValueError, "system account"):
+            books.save_account(self.conn, "4000", {"type": "expense"}, "Priya")
+        self.assertEqual(books.save_account(self.conn, "4000", {"name": "Omzet"}, "Priya")["name"], "Omzet")
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            books.save_account(self.conn, "BANK-9", {"name": "x", "type": "asset"}, "Priya")
+
+    def test_cli_reports(self):
+        self.assertEqual(cli(["--db", str(self.db), "report", "bs", "--to", "2026-12-31"]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "report", "bs", "--from", "2026-01-01"]), 1)
+
+
 class MigrationTest(unittest.TestCase):
+    def test_parallel_connects_do_not_collide(self):  # the dashboard serves requests on threads
+        with tempfile.TemporaryDirectory() as tmp:
+            db, errors = Path(tmp) / "b.db", []
+            books.connect(db).close()
+
+            def go():
+                try:
+                    for _ in range(10):
+                        books.connect(db).close()
+                except sqlite3.Error as e:
+                    errors.append(e)
+            threads = [threading.Thread(target=go) for _ in range(6)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            self.assertEqual(errors, [])
+
     def test_old_database_gains_new_columns_and_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "books.db"
@@ -593,6 +694,21 @@ class DashboardTest(unittest.TestCase):
         code, body = self.req(f"/invoices/{inv}/print")
         self.assertEqual(code, 200)
         self.assertIn(b"Api Customer", body)
+
+    def test_ledger_api(self):
+        with contextlib.closing(books.connect(self.db)) as c:
+            jid = books.create_journal(c, {"date": "2026-01-01", "memo": "Opening cash", "lines": [
+                {"account": "1000", "debit": "50"}, {"account": "3000", "credit": "50"}]})["id"]
+        self.assertEqual(json.loads(self.req("/api/journals")[1])[0]["id"], jid)
+        path = f"/api/journals/{jid}/status"
+        self.assertEqual(self.req(path, {"status": "approved", "actor": "claude"})[0], 400)
+        self.assertEqual(self.req(path, {"status": "approved", "actor": "Priya"})[0], 200)
+        bs = json.loads(self.req("/api/reports/bs?to=2026-12-31")[1])["currencies"]["EUR"]
+        self.assertEqual((bs["asset_cents"], bs["balanced"]), (5000, True))
+        self.assertEqual(self.req("/api/reports/pl?from=2026-12-31&to=2026-01-01")[0], 400)
+        code, body = self.req("/api/accounts", {"code": "6200", "fields": {"name": "Rent", "type": "expense"}, "actor": "Priya"})
+        self.assertEqual((code, json.loads(body)["name"]), (200, "Rent"))
+        self.assertEqual(len(json.loads(self.req("/api/ledger?account=1000")[1])), 1)
 
     def test_bank_lines_api(self):
         with contextlib.closing(books.connect(self.db)) as c:

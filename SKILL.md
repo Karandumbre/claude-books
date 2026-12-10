@@ -129,11 +129,16 @@ foreign tax was charged), save rules for that country too.
   "total": "1416.00",
   "source_file": "acme-INV-1042.pdf",
   "notes": "PO 7781. Bank details on page 2.",
+  "account": "5000",
   "lines": [
     {"description": "Steel brackets", "quantity": "100", "unit_price": "12.00", "amount": "1200.00"}
   ]
 }
 ```
+
+`account` is optional: the ledger account for the amount before tax (see **The ledger**). Leave it out for
+the default (5000 Purchases and expenses on bills, 4000 Sales on invoices) unless the chart has a better one,
+such as 6200 Rent for a rent bill.
 
 Rules for extraction:
 - Copy values exactly as printed. Never invent or estimate a value. Leave out a field you cannot find,
@@ -251,10 +256,43 @@ When the user gives you a bank statement (CSV export, PDF, MT940 or CAMT file, o
 5. The bookkeeper confirms matches in the dashboard's **Bank** tab. When the user tells you to, you can match
    with `books.py match TXN_ID INVOICE_ID [--amount 500.00]` (one line can pay several invoices; leave
    `--amount` out to match as much as fits), or mark a line that pays no invoice with
-   `books.py ignore TXN_ID --note "bank fee"`. Matching records a payment on the invoice; removing that payment
+   `books.py ignore TXN_ID --note "bank fee" [--account 6100]`. The account is where the line goes in the ledger
+   (bank fees, salaries, loan); without one it stays in 1900 Suspense. Leave transfers between the company's
+   own accounts without an account: both sides land in Suspense and cancel out. Matching records a payment on the invoice; removing that payment
    unmatches the line.
 
 Only approved invoices in the same currency can be matched.
+
+## The ledger
+
+The books keep a double-entry ledger. It is not posted by hand: the `ledger` view works it out from
+approved invoices, payments, bank lines and approved journal entries, so it always balances:
+
+| Source | Debit | Credit |
+| --- | --- | --- |
+| Approved bill | expense account (amount before tax), 1200 input tax | 2000 Accounts payable |
+| Approved invoice | 1100 Accounts receivable | sales account, 2100 output tax |
+| Payment | BANK-id if matched to a bank line, else 1000 Cash | (reverse of the above) |
+| Bank line, part not matched | its account, or 1900 Suspense | the bank, or the reverse |
+
+- Chart of accounts: `books.py accounts`. The system accounts (1000, 1100, 1200, 1900, 2000, 2100, 3000,
+  4000, 5000) and one `BANK-<id>` per company bank account always exist. Add accounts the business needs
+  with `books.py account 6200 name="Rent" type=expense` (types: asset, liability, equity, income, expense),
+  or rename one with `books.py account 4000 name="Omzet"`. At setup, offer a short chart that fits the
+  country and business (a shop needs stock and rent; a consultant needs travel and software); keep it small.
+- Journal entries are for what no invoice or bank line covers: opening balances, depreciation, loans,
+  owner's money, corrections. Draft one with `books.py journal entry.json`:
+  `{"date": "2026-01-01", "memo": "Opening balances", "currency": "EUR", "lines": [{"account": "BANK-1", "debit": "5000"}, {"account": "3000", "credit": "5000"}]}`.
+  It must balance. It counts only after a person approves it in the dashboard's **Ledger** tab;
+  `books.py journals` lists those waiting. Only draft one when the user asks for it or agrees to it.
+- Reports: `books.py report pl --from 2026-04-01 --to 2027-03-31` (profit and loss),
+  `books.py report bs --to 2027-03-31` (balance sheet), `books.py report trial --to ...` (trial balance),
+  and `books.py ledger --account 6200 --from ... --to ...` for the entries behind a number. Use the
+  company's financial year (April to March in India). Each currency is reported on its own: there is
+  no exchange to a base currency yet.
+- Money in 1900 Suspense is bank activity nobody has explained yet. Mention it when you report: the
+  numbers are not final until it is matched or given an account.
+- These reports help the bookkeeper and accountant; they are not filed accounts or tax returns.
 
 ## Things you must not do
 
@@ -262,6 +300,7 @@ Only approved invoices in the same currency can be matched.
 - Do not write to the database with your own SQL. Use `books.py` commands so every change is logged.
 - Do not record a payment unless the user tells you it was paid (amount and date, or "paid in full today").
   Do not match or ignore bank lines unless the user tells you to; suggest, and let them confirm.
+- Do not approve journal entries. There is no command for it: a person approves them in the dashboard.
 - Do not send an invoice or any email without the user's explicit OK for that recipient and message.
 - Do not verify bank accounts. There is no command for it: a person confirms details outside the invoice
   and marks them verified in the dashboard. Never tell the user an account is safe to pay because it
@@ -270,7 +309,7 @@ Only approved invoices in the same currency can be matched.
 ## Other commands
 
 - Correct a field you extracted: `books.py update 12 total=1416.00 due_date=2026-12-28`
-  Editable: kind, party, number, issue_date, due_date, currency, subtotal, tax, total, notes.
+  Editable: kind, party, number, issue_date, due_date, currency, subtotal, tax, total, notes, account.
   This sends the invoice back to review, so the bookkeeper checks it again. Line items cannot be edited;
   if they are badly wrong, tell the user.
 - Record a payment: `books.py pay 12 --amount 500.00 --date 2026-12-09 --method "bank transfer" --reference "TX-991"`
@@ -304,6 +343,9 @@ not included (and how many there are).
   current_cents, d1_30_cents, d31_60_cents, d61_90_cents, d90_plus_cents, plus open_cents, open_invoices.
 - `monthly_billed`: month, kind, currency, invoices, billed_cents.
 - `monthly_cash`: month, kind, currency, paid_cents (receivable = money in, payable = money out).
+- `ledger`: entry_date, source (invoice, payment, bank, journal), source_id, memo, currency, account_code,
+  account_name, account_type, amount_cents (debit > 0, credit < 0). `chart`: every account.
+  Prefer `books.py report` for profit and loss, balance sheet and trial balance.
 - Tables: `company`, `country_rules`, `invoice_checks`, `parties` (contacts), `bank_accounts` (party_id empty = ours; status unverified, verified,
   retired), `invoices` (pay_to_account_id), `line_items`, `payments`, `audit_log` (who changed what, when, in UTC).
 

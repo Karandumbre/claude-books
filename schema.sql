@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   sent_to        TEXT,
   place_of_supply TEXT,  -- where the supply is taxed, when the country requires it (e.g. India: state and code)
   tax_split      TEXT,   -- JSON: how each rate's tax is divided, e.g. [{"name":"CGST","share":50},{"name":"SGST","share":50}]
+  account_code   TEXT,   -- ledger account for the amount before tax; NULL = 4000 Sales or 5000 Purchases
   UNIQUE (kind, party_id, number)
 );
 
@@ -143,7 +144,50 @@ CREATE TABLE IF NOT EXISTS bank_transactions (
   fingerprint       TEXT NOT NULL UNIQUE,  -- stops the same line being imported twice
   ignored_note      TEXT,            -- set when a person says this line pays no invoice
   ignored_by        TEXT,
+  account_code      TEXT,            -- ledger account for the unmatched part; NULL = 1900 Suspense
   created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Chart of accounts. Bank accounts of our company are accounts too, as BANK-<id> (see the chart view).
+-- The system accounts below are what the ledger view posts to; their codes never change, names can.
+-- shortcut: system codes are fixed, so a country's own numbering (e.g. Dutch RGS) only fits around them;
+-- add a role column mapping when someone needs their statutory codes on those accounts.
+CREATE TABLE IF NOT EXISTS ledger_accounts (
+  code   TEXT PRIMARY KEY,
+  name   TEXT NOT NULL,
+  type   TEXT NOT NULL CHECK (type IN ('asset', 'liability', 'equity', 'income', 'expense')),
+  system INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO ledger_accounts(code, name, type, system) VALUES
+  ('1000', 'Cash and payments not matched to a bank line', 'asset', 1),
+  ('1100', 'Accounts receivable', 'asset', 1),
+  ('1200', 'Tax paid on purchases (input tax)', 'asset', 1),
+  ('1900', 'Suspense: bank lines not yet explained', 'asset', 1),
+  ('2000', 'Accounts payable', 'liability', 1),
+  ('2100', 'Tax charged on sales (output tax)', 'liability', 1),
+  ('3000', 'Opening balances', 'equity', 1),
+  ('3100', 'Retained earnings', 'equity', 0),
+  ('4000', 'Sales', 'income', 1),
+  ('5000', 'Purchases and expenses', 'expense', 1);
+
+-- Manual journal entries: opening balances, depreciation, corrections. Claude may draft them;
+-- only approved ones count, and only a person approves. Each must balance per currency.
+CREATE TABLE IF NOT EXISTS journals (
+  id          INTEGER PRIMARY KEY,
+  entry_date  TEXT NOT NULL,
+  memo        TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'needs_review' CHECK (status IN ('needs_review', 'approved', 'rejected')),
+  created_by  TEXT NOT NULL,
+  approved_by TEXT,
+  created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS journal_lines (
+  id           INTEGER PRIMARY KEY,
+  journal_id   INTEGER NOT NULL REFERENCES journals(id) ON DELETE CASCADE,
+  account_code TEXT NOT NULL,      -- checked against the chart view in books.py (BANK-<id> has no table row)
+  currency     TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents <> 0),  -- debit > 0, credit < 0
+  memo         TEXT
 );
 
 -- Every change, by Claude or by a person. Never updated or deleted by the app.
@@ -162,6 +206,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_invoice ON audit_log(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_bank_party ON bank_accounts(party_id);
 CREATE INDEX IF NOT EXISTS idx_checks_invoice ON invoice_checks(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_payments_txn ON payments(bank_txn_id);
+CREATE INDEX IF NOT EXISTS idx_journal_lines ON journal_lines(journal_id);
 
 -- One row per invoice with paid amount, balance, overdue days and review flags.
 DROP VIEW IF EXISTS invoice_view;
@@ -173,7 +218,7 @@ SELECT
   i.total_cents - COALESCE(pay.paid, 0) AS balance_cents,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
-  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split,
+  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code,
   CASE WHEN COALESCE(pay.paid, 0) = 0 THEN 'unpaid'
        WHEN COALESCE(pay.paid, 0) < i.total_cents THEN 'partial'
        ELSE 'paid' END AS payment_state,
@@ -264,3 +309,61 @@ FROM bank_transactions t
 JOIN bank_accounts ba ON ba.id = t.account_id
 LEFT JOIN (SELECT bank_txn_id, SUM(amount_cents) AS cents FROM payments
            WHERE bank_txn_id IS NOT NULL GROUP BY bank_txn_id) m ON m.bank_txn_id = t.id;
+
+-- Every account, including one per bank account of our company.
+DROP VIEW IF EXISTS chart;
+CREATE VIEW chart AS
+SELECT code, name, type, system FROM ledger_accounts
+UNION ALL
+SELECT 'BANK-' || id, 'Bank ' || COALESCE(bank_name || ' ', '') || COALESCE(iban, account_number), 'asset', 1
+FROM bank_accounts WHERE party_id IS NULL;
+
+-- The double-entry ledger, worked out from the books: debits > 0, credits < 0.
+-- Every source posts balanced amounts in one currency, so each currency balances on its own.
+--   approved invoice   receivable: AR / sales + output tax     payable: expense + input tax / AP
+--   payment            to BANK-<id> when matched to a bank line, else 1000 Cash
+--   bank line          the part not matched to a payment, against its account or 1900 Suspense
+--   approved journal   as entered
+DROP VIEW IF EXISTS ledger;
+CREATE VIEW ledger AS
+WITH inv AS (SELECT * FROM invoices WHERE status = 'approved'),
+pay AS (SELECT pm.*, i.kind, i.currency, i.number, t.account_id
+        FROM payments pm JOIN inv i ON i.id = pm.invoice_id
+        LEFT JOIN bank_transactions t ON t.id = pm.bank_txn_id),
+bank_rest AS (  -- the signed part of each bank line that no payment on an approved invoice explains
+  SELECT t.id, t.booked_on, t.currency, t.account_id, t.account_code,
+         COALESCE(t.ignored_note, t.counterparty, t.description) AS memo,
+         t.amount_cents - (CASE WHEN t.amount_cents > 0 THEN 1 ELSE -1 END) * COALESCE(m.cents, 0) AS rest
+  FROM bank_transactions t
+  LEFT JOIN (SELECT bank_txn_id, SUM(amount_cents) AS cents FROM pay GROUP BY bank_txn_id) m ON m.bank_txn_id = t.id),
+rows AS (
+  SELECT issue_date AS entry_date, 'invoice' AS source, id AS source_id, number AS memo, currency,
+         CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END AS account_code,
+         CASE kind WHEN 'receivable' THEN total_cents ELSE -total_cents END AS amount_cents FROM inv
+  UNION ALL
+  SELECT issue_date, 'invoice', id, number, currency,
+         COALESCE(account_code, CASE kind WHEN 'receivable' THEN '4000' ELSE '5000' END),
+         CASE kind WHEN 'receivable' THEN tax_cents - total_cents ELSE total_cents - tax_cents END FROM inv
+  UNION ALL
+  SELECT issue_date, 'invoice', id, number, currency,
+         CASE kind WHEN 'receivable' THEN '2100' ELSE '1200' END,
+         CASE kind WHEN 'receivable' THEN -tax_cents ELSE tax_cents END FROM inv
+  UNION ALL
+  SELECT paid_on, 'payment', id, number, currency,
+         COALESCE('BANK-' || account_id, '1000'),
+         CASE kind WHEN 'receivable' THEN amount_cents ELSE -amount_cents END FROM pay
+  UNION ALL
+  SELECT paid_on, 'payment', id, number, currency,
+         CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END,
+         CASE kind WHEN 'receivable' THEN -amount_cents ELSE amount_cents END FROM pay
+  UNION ALL
+  SELECT booked_on, 'bank', id, memo, currency, 'BANK-' || account_id, rest FROM bank_rest
+  UNION ALL
+  SELECT booked_on, 'bank', id, memo, currency, COALESCE(account_code, '1900'), -rest FROM bank_rest
+  UNION ALL
+  SELECT j.entry_date, 'journal', j.id, COALESCE(l.memo, j.memo), l.currency, l.account_code, l.amount_cents
+  FROM journal_lines l JOIN journals j ON j.id = l.journal_id WHERE j.status = 'approved'
+)
+SELECT r.*, c.name AS account_name, c.type AS account_type
+FROM rows r LEFT JOIN chart c ON c.code = r.account_code
+WHERE r.amount_cents <> 0;

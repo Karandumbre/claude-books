@@ -49,6 +49,7 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 | Payables / Receivables | Approved bills and invoices, with balance, due date and overdue days. Record or remove payments. Create a new invoice from Receivables. |
 | All invoices | Everything, including rejected ones. |
 | Reports | Aging (not yet due, 1–30, 31–60, 61–90, 90+ days), cash in and out by month, invoiced by month. |
+| Ledger | Profit and loss, balance sheet and trial balance for any period, the chart of accounts, and journal entries waiting for approval. Click an account to see its entries. |
 | Contacts | Customers and vendors with tax ID, country, payment terms, bank accounts and their invoices. Add or correct them. |
 | Activity | Every change, newest first. |
 | Settings | Your company profile, bank accounts, and the tax rules Claude is using. |
@@ -74,6 +75,25 @@ checking that they add up from the opening to the closing balance, and skips lin
 tab lists unmatched lines with suggested invoices and the reasons (invoice number in the payment text, amount equals
 the balance, name, known bank account). Click **Match** to record the payment, or ignore lines that pay no invoice
 (fees, transfers between your accounts). Money paid to an account that is not the vendor's verified one is flagged.
+
+## Ledger: profit and loss, balance sheet
+
+The books keep a double-entry ledger, worked out from what is already there: approved bills and invoices
+(with tax on its own account), payments, and bank lines. Nothing is posted by hand, so it always balances.
+Each bill or invoice can go to its own account (rent, software, sales of services); bank lines that pay no
+invoice, such as fees, can too. Bank activity nobody has explained yet waits in a Suspense account.
+
+For what no invoice covers (opening balances, depreciation, a loan, the owner putting money in), Claude
+drafts a journal entry and a person approves it in the **Ledger** tab. Ask Claude "profit and loss for
+this financial year" or "balance sheet at 31 March", or open the Ledger tab.
+
+Each currency is reported on its own (no exchange rates yet), and the reports are for the bookkeeper and
+accountant, not filed accounts.
+
+```bash
+python3 scripts/books.py --db books/books.db report pl --from 2026-04-01 --to 2027-03-31
+python3 scripts/books.py --db books/books.db report bs --to 2027-03-31
+```
 
 ## Tax rules for any country
 
@@ -120,8 +140,9 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 ## What it does not do
 
 It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Credit notes and e-invoice formats
-(Peppol, India's IRN) are not supported yet. It is not full accounting: no double-entry ledger, chart of accounts,
-tax returns, or multi-company support. Statement matching needs the same currency on both sides (no FX), and lines
+(Peppol, India's IRN) are not supported yet. It keeps a double-entry ledger with profit and loss and a balance
+sheet, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
+handle several companies. Statement matching needs the same currency on both sides (no FX), and lines
 are not fetched from the bank automatically. Line items cannot be edited in the dashboard
 (header fields and totals can).
 
