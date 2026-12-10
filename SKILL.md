@@ -131,10 +131,14 @@ foreign tax was charged), save rules for that country too.
   "notes": "PO 7781. Bank details on page 2.",
   "account": "5000",
   "lines": [
-    {"description": "Steel brackets", "quantity": "100", "unit_price": "12.00", "amount": "1200.00"}
+    {"description": "Steel brackets", "quantity": "100", "unit_price": "12.00", "amount": "1200.00",
+     "tax_rate": "18", "code": "7326", "unit": "NOS"}
   ]
 }
 ```
+
+`tax_rate`, `code` (HSN/SAC or other item code) and `unit` (NOS, KGS, ...) per line, and `tax_split` and `place_of_supply` on the
+invoice, are optional: copy them when printed; tax returns use them.
 
 `account` is optional: the ledger account for the amount before tax (see **The ledger**). Leave it out for
 the default (5000 Purchases and expenses on bills, 4000 Sales on invoices) unless the chart has a better one,
@@ -315,12 +319,46 @@ approved invoices, payments, bank lines and approved journal entries, so it alwa
   numbers are not final until it is matched or given an account.
 - These reports help the bookkeeper and accountant; they are not filed accounts or tax returns.
 
+## Tax returns (GST, VAT)
+
+The code gives you the data; you build the return from it, because return formats change often.
+Prepare returns for the bookkeeper or accountant to check and file. Never file one yourself.
+
+1. `books.py taxreport --from 2026-11-01 --to 2026-11-30` returns every approved sale and purchase dated in
+   the period with the customer's or vendor's tax ID, country, place of supply, and taxable value and tax per
+   rate and per part (CGST, SGST, IGST, or `tax` when undivided), plus `totals` per kind, currency and rate,
+   and `items`: sales per item code (HSN/SAC), unit and rate, split by whether the customer has a tax ID.
+   A line with no `unit` needs one before an Indian HSN summary is complete: ask the user, and set units
+   on invoice drafts (`unit` per line, e.g. the GST UQC code) so the next return has them.
+   Read `notes` first and tell the user about them: invoices still waiting for review are left out, and a
+   rate of `null` means the bill's lines did not give one (fix it with `books.py update ID tax_split=...` or
+   by re-reading the bill).
+2. Research the authority's current return format before building it, preferring its own pages:
+   for India the GST portal's GSTR-1 JSON (offline tool) schema and the GSTR-3B tables; for VAT, the
+   country's return boxes. Save what you learn in the country rules (for example a `returns` key) with
+   sources, so next month uses the same mapping. Check thresholds again each time (India: when a B2C
+   inter-state invoice counts as "large").
+3. Build the file or the figures from `taxreport` only. Do not add sales or bills it does not contain.
+   Write files next to the database (for example `books/returns/GSTR1-2026-11.json`), show the user the
+   totals per table, and say what you could not place (for example a sale with no place of supply).
+4. Matching what suppliers filed (India: GSTR-2B). Read the file the user downloads from the portal, write
+   it as `[{"supplier_tax_id", "number", "date", "taxable", "tax", "total"}]`, and run
+   `books.py taxmatch 2b.json --from 2026-11-01 --to 2026-11-30 --source GSTR-2B`. Each approved bill with
+   tax gets a `GSTR-2B` check: pass when found with the same amounts, warn when missing or different, and
+   the bookkeeper sees it on the bill. Report the three lists: `not_filed` (tax on these may not be
+   claimable yet; the supplier may file it later, so it can match next month), `differs`, and
+   `not_in_books` (bills the user may have missed: ask for them).
+5. For GSTR-3B, base input tax credit on bills that matched 2B, and say which were left out and why.
+6. Record purchases with what the return needs: `tax_split` (e.g. `"IGST 100"` or `"CGST 50, SGST 50"`),
+   `place_of_supply`, and per line `tax_rate` and `code` when the bill shows them.
+
 ## Things you must not do
 
 - Do not approve or reject invoices. There is no command for it on purpose: that is the bookkeeper's job.
 - Do not write to the database with your own SQL. Use `books.py` commands so every change is logged.
 - Do not record a payment unless the user tells you it was paid (amount and date, or "paid in full today").
   Do not match or ignore bank lines unless the user tells you to; suggest, and let them confirm.
+- Do not file tax returns or upload anything to a tax portal; prepare them for a person to check and file.
 - Do not approve journal entries. There is no command for it: a person approves them in the dashboard.
 - Do not send an invoice or any email without the user's explicit OK for that recipient and message.
 - Do not verify bank accounts. There is no command for it: a person confirms details outside the invoice

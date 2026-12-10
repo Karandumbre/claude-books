@@ -112,7 +112,8 @@ CREATE TABLE IF NOT EXISTS line_items (
   unit_price_cents INTEGER,
   amount_cents     INTEGER NOT NULL,
   tax_rate         REAL,           -- percent; set on invoices created here
-  item_code        TEXT            -- e.g. HSN/SAC code in India
+  item_code        TEXT,           -- e.g. HSN/SAC code in India
+  unit             TEXT            -- unit of quantity as printed or required, e.g. NOS, KGS (India: UQC)
 );
 
 CREATE TABLE IF NOT EXISTS payments (

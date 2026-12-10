@@ -125,11 +125,63 @@ class IndiaTest(CountryTest):
         self.assertIn("Tax 18%", books.render_invoice(self.conn, d["id"]))
         self.assertEqual(books.get_row(self.conn, d["id"])["total_cents"], 2360000)
 
-    def test_split_only_on_drafts(self):
+    def test_split_on_a_recorded_bill_keeps_its_totals(self):
         row = books.ingest(self.conn, {"seller": self.KARNATAKA, "buyer": self.us(), "number": "1",
-                                       "issue_date": "2026-11-18", "total": "118"})
-        with self.assertRaisesRegex(ValueError, "only on drafts"):
-            books.update_invoice(self.conn, row["id"], {"tax_split": "IGST 100"}, "Karan")
+                                       "issue_date": "2026-11-18", "subtotal": "100", "tax": "18.01", "total": "118.01"})
+        books.update_invoice(self.conn, row["id"], {"tax_split": "CGST 50, SGST 50"}, "Karan")
+        self.assertEqual(books.get_row(self.conn, row["id"])["total_cents"], 11801)
+        self.assertEqual(books.split_amount(1801, books.clean_split("CGST 50, SGST 50")), [("CGST", 901), ("SGST", 900)])
+
+    def gst_month(self):
+        """November: one intra-state and one inter-state sale issued here, two bills, a receipt without GST."""
+        sale = lambda cust, split, place: books.issue_invoice(self.conn, self.draft(cust, [
+            {"description": "GI pipe", "code": "7306", "quantity": "10", "unit": "NOS", "unit_price": "400", "tax_rate": "18"},
+            {"description": "Washers", "code": "7318", "quantity": "100", "unit_price": "1", "tax_rate": "5"}],
+            tax_split=split, place_of_supply=place)["id"], "Karan")["invoice"]
+        local, interstate = sale(self.PATIL, "CGST 50, SGST 50", "Maharashtra (27)"), sale(self.KARNATAKA, "IGST 100", "Karnataka (29)")
+        for inv in (local, interstate):  # issued today; the return is for November
+            self.conn.execute("UPDATE invoices SET issue_date = '2026-11-25' WHERE id = ?", (inv["id"],))
+        b1 = self.bill(self.KARNATAKA, "BSI/2026/1187", "60000.00", "10800.00", tax_split="IGST 100",
+                       lines=[{"description": "Steel", "amount": "60000.00", "tax_rate": "18", "code": "7208"}])
+        b2 = self.bill(self.PATIL, "PH-0042", "1000.00", "180.00", tax_split="CGST 50, SGST 50")
+        for b in (b1, b2):
+            books.set_status(self.conn, b["id"], "approved", "Karan")
+        return local, interstate, b1, b2
+
+    def test_gst_return_data(self):
+        self.gst_month()
+        r = books.tax_report(self.conn, "2026-11-01", "2026-11-30")
+        self.assertEqual(r["notes"], ["tax rate unknown (lines give no single rate) on: PH-0042"])
+        t = {(x["kind"], x["rate"]): (x["taxable_cents"], x["parts"]) for x in r["totals"]}
+        # sales: 4000 at 18% and 100 at 5% on each of the two invoices
+        self.assertEqual(t[("receivable", 18)], (800000, {"CGST": 36000, "SGST": 36000, "IGST": 72000}))
+        self.assertEqual(t[("receivable", 5)], (20000, {"CGST": 250, "SGST": 250, "IGST": 500}))
+        self.assertEqual(t[("payable", 18)], (6000000, {"IGST": 1080000}))
+        self.assertEqual(t[("payable", None)], (100000, {"CGST": 9000, "SGST": 9000}))
+        hsn = {(i["code"], i["with_tax_id"]): (i["unit"], i["quantity"], i["taxable_cents"]) for i in r["items"]}
+        self.assertEqual((hsn[("7306", True)], hsn[("7318", True)]), (("NOS", 20, 800000), (None, 200, 20000)))
+        sales = [d for d in r["documents"] if d["kind"] == "receivable"]
+        self.assertEqual([(d["party_tax_id"], d["place_of_supply"]) for d in sales],
+                         [("27AABCP4321K1ZH", "Maharashtra (27)"), ("29AACCB5678L1Z2", "Karnataka (29)")])
+        self.assertIn("10 NOS", books.render_invoice(self.conn, sales[0]["id"]))
+        with self.assertRaisesRegex(ValueError, "period is required"):
+            books.tax_report(self.conn, None, "2026-11-30")
+
+    def test_gstr_2b_matching_flags_missing_and_different_bills(self):
+        _, _, b1, b2 = self.gst_month()
+        filing = [{"supplier_tax_id": "29AACCB5678L1Z2", "number": "BSI/2026/01187", "date": "2026-11-20",
+                   "taxable": "60000.00", "tax": "10800.00", "total": "70800.00"},
+                  {"supplier_tax_id": "24AAACG1234A1Z5", "number": "G-9", "taxable": "500", "tax": "90", "total": "590"}]
+        r = books.match_filings(self.conn, filing, "2026-11-01", "2026-11-30", "GSTR-2B")
+        self.assertEqual([b["invoice_id"] for b in r["matched"]], [b1["id"]])  # number matched despite the extra 0
+        self.assertEqual([b["invoice_id"] for b in r["not_filed"]], [b2["id"]])
+        self.assertEqual([f["number"] for f in r["not_in_books"]], ["G-9"])
+        self.assertIn("WARN GSTR-2B: not in the supplier's filing", books.get_row(self.conn, b2["id"])["flags"])
+        filing[0]["tax"] = "10000.00"
+        r = books.match_filings(self.conn, filing, "2026-11-01", "2026-11-30", "GSTR-2B")
+        self.assertIn("tax 10000 filed, 10800 on the bill", r["differs"][0]["differences"][0])
+        checks = books.get_invoice(self.conn, b1["id"])["checks"]
+        self.assertEqual([c["result"] for c in checks if c["rule"] == "GSTR-2B"], ["warn"])  # replaced, not added
 
     def test_financial_year_prefix(self):
         fy = lambda d: books.invoice_prefix("SGT/{fy}/", datetime.date.fromisoformat(d))

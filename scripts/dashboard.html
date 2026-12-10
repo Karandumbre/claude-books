@@ -526,8 +526,8 @@ document.addEventListener("submit", e => {
 function linesTable(d) {
   const taxed = d.lines.some(l => l.tax_rate != null), coded = d.lines.some(l => l.item_code);
   return `<h2>Line items</h2>` + (d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th>${coded ? "<th>Code</th>" : ""}
-    <th class="num">Qty</th><th class="num">Unit</th>${taxed ? `<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
-    ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td>${coded ? `<td>${esc(l.item_code)}</td>` : ""}<td class="num">${l.quantity ?? ""}</td>
+    <th class="num">Qty</th><th class="num">Unit price</th>${taxed ? `<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
+    ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td>${coded ? `<td>${esc(l.item_code)}</td>` : ""}<td class="num">${l.quantity ?? ""}${l.unit ? " " + esc(l.unit) : ""}</td>
       <td class="num">${dec(l.unit_price_cents)}</td>${taxed ? `<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
       <td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="bar">None extracted.</p>`);
 }
@@ -536,6 +536,7 @@ const lineRow = (l = {}) => `<tr>
   <td><input name="description" value="${esc(l.description)}" aria-label="Description" style="width:100%"></td>
   <td><input name="code" value="${esc(l.item_code)}" aria-label="Item code, e.g. HSN or SAC" size="6"></td>
   <td><input name="quantity" value="${l.quantity ?? 1}" aria-label="Quantity" size="4" inputmode="decimal"></td>
+  <td><input name="unit" value="${esc(l.unit)}" aria-label="Unit, e.g. NOS or KGS" size="4"></td>
   <td><input name="unit_price" value="${dec(l.unit_price_cents)}" aria-label="Unit price" size="8" inputmode="decimal"></td>
   <td><input name="tax_rate" value="${l.tax_rate ?? ""}" aria-label="Tax rate, percent" size="4" inputmode="decimal"></td>
   <td><button class="link" type="button" data-remove-line aria-label="Remove line">✕</button></td></tr>`;
@@ -554,7 +555,7 @@ function draftEditor(d) {
     <label>Currency<input name="currency" value="${esc(i.currency || state.company?.base_currency)}"></label>
     <label>Place of supply (if required)<input name="place_of_supply" value="${esc(i.place_of_supply)}" placeholder="e.g. Maharashtra (27)"></label>
     <label>Tax split (if required)<input name="tax_split" value="${esc(splitText(i.tax_split))}" placeholder="e.g. CGST 50, SGST 50"></label>
-    <div class="wide table-wrap"><table id="draft-lines"><thead><tr><th>Description</th><th>Code</th><th>Qty</th><th>Unit price</th><th>Tax %</th><th></th></tr></thead>
+    <div class="wide table-wrap"><table id="draft-lines"><thead><tr><th>Description</th><th>Code</th><th>Qty</th><th>Unit</th><th>Unit price</th><th>Tax %</th><th></th></tr></thead>
       <tbody>${lines.map(lineRow).join("")}</tbody></table>
       <button class="link" type="button" id="add-line" style="margin-top:6px">+ Add line</button></div>
     <label class="wide">Notes printed on the invoice<textarea name="notes" placeholder="e.g. VAT reverse charged">${esc(i.notes)}</textarea></label>

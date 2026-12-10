@@ -102,6 +102,17 @@ python3 scripts/books.py --db books/books.db report pl --from 2026-04-01 --to 20
 python3 scripts/books.py --db books/books.db report bs --to 2027-03-31
 ```
 
+## Tax returns: GSTR-1, GSTR-3B, VAT
+
+`books.py taxreport --from --to` gives the data for a return: every approved sale and purchase in the period with
+tax per rate and per part (CGST, SGST, IGST), totals, and an HSN/SAC summary. Claude checks the authority's current
+format and builds the return from it (for India, the GSTR-1 JSON and the GSTR-3B figures) for your accountant to
+check and file. It never files anything itself.
+
+Give Claude your GSTR-2B (what suppliers reported) and it matches it with your approved bills: bills missing from
+it or with different amounts get a warning, so you know which input tax credit is at risk, and invoices in 2B that
+are not in your books are listed.
+
 ## Tax rules for any country
 
 There are no built-in country packs. At setup Claude asks about your tax situation (registered or not, which scheme,
@@ -148,7 +159,7 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Credit notes and e-invoice formats
 (Peppol, India's IRN) are not supported yet. It keeps a double-entry ledger with profit and loss and a balance
-sheet, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
+sheet and prepares tax return data, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
 handle several companies. Statement matching needs the same currency on both sides (no FX), and lines
 are not fetched from the bank automatically. Line items cannot be edited in the dashboard
 (header fields and totals can).

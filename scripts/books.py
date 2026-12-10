@@ -26,6 +26,8 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py journal entry.json | journals [--all]     (draft a journal entry; a person approves it)
   books.py ledger [--from] [--to] [--account CODE]   (the double-entry ledger)
   books.py report trial|pl|bs [--from] [--to]        (trial balance, profit and loss, balance sheet)
+  books.py taxreport --from --to                     (data for a tax return: GSTR-1/3B, VAT)
+  books.py taxmatch filing.json --from --to [--source GSTR-2B]  (match suppliers' filings with bills)
 
 Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
@@ -69,7 +71,7 @@ NEW_COLUMNS = {
                  ("account_code", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1")],
-    "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT")],
+    "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
     "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
     "bank_transactions": [("account_code", "TEXT")],
 }
@@ -298,6 +300,8 @@ def ingest(conn, data, actor="claude"):
     subtotal = check(lambda: to_cents(data.get("subtotal"), "subtotal"))
     if not number and issue_date and total is not None:
         number = f"RECEIPT {issue_date} {Decimal(total) / 100:.2f}"  # the same slip twice is then a duplicate
+    place = str(data.get("place_of_supply") or "").strip() or None
+    split = check(lambda: clean_split(data.get("tax_split")))
     paid = data.get("paid")
     if paid is not None:  # the document shows it is already paid, e.g. a receipt paid in cash
         if not isinstance(paid, dict) or not str(paid.get("method") or "").strip():
@@ -328,7 +332,16 @@ def ingest(conn, data, actor="claude"):
             amount = round(qty * unit)
         if amount is None:
             errors.append(f"{f}.amount: required (or give quantity and unit_price)")
-        lines.append((desc, qty, unit, amount))
+        rate = line.get("tax_rate")
+        try:
+            rate = float(Decimal(str(rate))) if rate not in (None, "") else None
+            if rate is not None and not 0 <= rate <= 100:
+                raise InvalidOperation
+        except InvalidOperation:
+            errors.append(f"{f}.tax_rate: a percentage from 0 to 100: {rate!r}")
+            rate = None
+        lines.append((desc, qty, unit, amount, rate, str(line.get("code") or "").strip() or None,
+                      str(line.get("unit") or "").strip() or None))
 
     if errors:
         raise ValueError("invoice not saved:\n  " + "\n  ".join(errors))
@@ -346,13 +359,15 @@ def ingest(conn, data, actor="claude"):
             raise ValueError(f"duplicate: {kind} {number} from {party} already exists as invoice id {dup[0]}")
         cur = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency,
-                 subtotal_cents, tax_cents, total_cents, source_file, notes, side_check, account_code)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 subtotal_cents, tax_cents, total_cents, source_file, notes, side_check, account_code,
+                 place_of_supply, tax_split)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check,
-             account))
+             account, place, json.dumps(split) if split else None))
         inv_id = cur.lastrowid
         conn.executemany(
-            "INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents) VALUES (?,?,?,?,?)",
+            """INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents, tax_rate, item_code,
+                 unit) VALUES (?,?,?,?,?,?,?,?)""",
             [(inv_id, *l) for l in lines])
         log(conn, actor, inv_id, "created", {"source_file": source})
         if paid and total and total > 0:
@@ -405,9 +420,7 @@ def update_invoice(conn, inv_id, fields, actor):
             new, old, col = to_currency(value), before["currency"], "currency"
         elif key == "account":
             new, old, col = posting_account(conn, value), before["account_code"], "account_code"
-        elif key == "tax_split":
-            if before["issue_state"] != "draft":
-                raise ValueError("tax_split: only on drafts; recorded invoices keep the tax they show")
+        elif key == "tax_split":  # on a recorded invoice it only divides the tax it shows
             split = clean_split(value)
             new, old, col = json.dumps(split) if split else None, before["tax_split"], "tax_split"
         else:  # number, notes, place_of_supply
@@ -425,9 +438,9 @@ def update_invoice(conn, inv_id, fields, actor):
         sets = ", ".join(f"{c} = ?" for c in cols)
         try:
             conn.execute(f"UPDATE invoices SET {sets} WHERE id = ?", (*cols.values(), inv_id))
-            if "tax_split" in cols:  # tax per part changes the totals
+            if "tax_split" in cols and before["issue_state"] == "draft":  # tax per part changes a draft's totals
                 store_lines(conn, inv_id, [tuple(r) for r in conn.execute(
-                    """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code
+                    """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code, unit
                        FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv_id,))])
         except sqlite3.IntegrityError:
             raise ValueError("another invoice already has this kind, party and number")
@@ -829,7 +842,7 @@ def price_lines(lines):
         if unit is None:
             errors.append(f"{f}.unit_price: required"); continue
         rows.append((desc, float(qty), unit, int((qty * unit).quantize(Decimal(1), ROUND_HALF_UP)), float(rate),
-                     str(line.get("code") or "").strip() or None))
+                     str(line.get("code") or "").strip() or None, str(line.get("unit") or "").strip() or None))
     if errors:
         raise ValueError("\n  ".join(errors))
     return rows
@@ -885,7 +898,7 @@ def tax_by_rate(rows, split=None):
 def store_lines(conn, inv_id, rows):
     conn.execute("DELETE FROM line_items WHERE invoice_id = ?", (inv_id,))
     conn.executemany("""INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents,
-                          tax_rate, item_code) VALUES (?,?,?,?,?,?,?)""", [(inv_id, *r) for r in rows])
+                          tax_rate, item_code, unit) VALUES (?,?,?,?,?,?,?,?)""", [(inv_id, *r) for r in rows])
     split = conn.execute("SELECT tax_split FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0]
     subtotal = sum(r[3] for r in rows)
     tax = sum(g[1] for g in tax_by_rate(rows, split and json.loads(split)).values())
@@ -1020,8 +1033,8 @@ def render_invoice(conn, inv_id):
     e = lambda v: html.escape(str(v or ""))
     br = lambda v: e(v).replace("\n", "<br>")
     money = lambda c: f"{i['currency']} {c / 100:,.2f}"
-    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"])
-            for l in d["lines"]]
+    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"],
+             l["unit"]) for l in d["lines"]]
     rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
     has_code = any(r[5] for r in rows)
     split = json.loads(i["tax_split"]) if i["tax_split"] else None
@@ -1029,7 +1042,7 @@ def render_invoice(conn, inv_id):
     banner = ("DRAFT: not a valid invoice" if i["issue_state"] == "draft"
               else "VOID" if i["status"] == "rejected" else "")
     lines_html = "".join(
-        f"<tr><td>{e(r[0])}</td>{f'<td>{e(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}</td>"
+        f"<tr><td>{e(r[0])}</td>{f'<td>{e(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}{' ' + e(r[6]) if r[6] else ''}</td>"
         f"<td class=n>{'' if r[2] is None else money(r[2])}</td>"
         f"<td class=n>{'' if r[4] is None else f'{r[4]:g}%'}</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
     tax_html = "".join(
@@ -1445,6 +1458,161 @@ def balance_sheet(conn, end=None):
     return {"to": end, "currencies": out}
 
 
+# ---------- tax returns ----------
+# Country-neutral data for any tax return (GSTR-1 and 3B in India, VAT returns elsewhere). Claude turns it
+# into the authority's current file format, which changes too often to hard-code.
+
+def split_amount(tax_cents, split):
+    """Divide a printed tax amount by the split's shares; the last part takes the rounding remainder."""
+    if not split:
+        return [("tax", tax_cents)]
+    parts, left = [], tax_cents
+    for i, p in enumerate(split):
+        cents = left if i == len(split) - 1 else int((Decimal(tax_cents) * Decimal(str(p["share"])) / 100)
+                                                     .quantize(Decimal(1), ROUND_HALF_UP))
+        parts.append((p["name"], cents))
+        left -= cents
+    return parts
+
+
+def doc_tax(inv, rows):
+    """Tax per rate for one invoice: [{rate, taxable_cents, tax_cents, parts: {name: cents}}].
+    Invoices issued here are worked out from their lines. Recorded ones keep the tax they show; their rate is
+    known only when every line gives the same one."""
+    split = json.loads(inv["tax_split"]) if inv["tax_split"] else None
+    if inv["issue_state"] == "issued":
+        return [{"rate": rate, "taxable_cents": g[0], "tax_cents": g[1],
+                 "parts": {n: c for n, _, c in g[2]} if g[2] else {"tax": g[1]}}
+                for rate, g in sorted(tax_by_rate(rows, split).items())]
+    rates = {r[4] for r in rows}
+    rate = rates.pop() if len(rates) == 1 and None not in rates else None
+    return [{"rate": rate, "taxable_cents": inv["subtotal_cents"], "tax_cents": inv["tax_cents"],
+             "parts": dict(split_amount(inv["tax_cents"], split))}]
+
+
+def tax_report(conn, start, end):
+    """Approved sales and purchases dated in the period, with tax per rate and part, totals, and an item-code
+    (HSN/SAC) summary of sales. Amounts per currency, never added across currencies."""
+    _, _, start, end = period(start, end)
+    if not (start and end):
+        raise ValueError("from and to: the return period is required")
+    invs = conn.execute(
+        """SELECT v.*, p.tax_id AS party_tax_id, p.country AS party_country FROM invoice_view v
+           JOIN parties p ON p.id = v.party_id
+           WHERE v.status = 'approved' AND v.issue_date BETWEEN ? AND ? ORDER BY v.issue_date, v.id""",
+        (start, end)).fetchall()
+    docs, totals, items = [], {}, {}
+    for inv in invs:
+        rows = [tuple(r) for r in conn.execute(
+            """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code, unit
+               FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv["id"],))]
+        buckets = doc_tax(inv, rows)
+        docs.append({k: inv[k] for k in ("id", "kind", "number", "issue_date", "party", "party_tax_id", "party_country",
+                                         "place_of_supply", "currency", "total_cents", "side_check")} | {"rates": buckets})
+        for b in buckets:
+            t = totals.setdefault((inv["kind"], inv["currency"], b["rate"]), {"taxable_cents": 0, "tax_cents": 0, "parts": {}})
+            t["taxable_cents"] += b["taxable_cents"]; t["tax_cents"] += b["tax_cents"]
+            for name, cents in b["parts"].items():
+                t["parts"][name] = t["parts"].get(name, 0) + cents
+        if inv["kind"] == "receivable":
+            split = json.loads(inv["tax_split"]) if inv["tax_split"] else None
+            for desc, qty, _, amount, rate, code, unit in rows:
+                key = (inv["currency"], code, unit, rate, bool(inv["party_tax_id"]))
+                it = items.setdefault(key, {"description": desc, "quantity": 0, "taxable_cents": 0, "parts": {}})
+                it["quantity"] += qty or 0
+                it["taxable_cents"] += amount
+                for name, part_rate in ([(p["name"], rate * p["share"] / 100) for p in split] if split and rate
+                                        else [("tax", rate or 0)]):
+                    it["parts"][name] = it["parts"].get(name, 0) + int(
+                        (Decimal(amount) * Decimal(str(part_rate)) / 100).quantize(Decimal(1), ROUND_HALF_UP))
+    pending = conn.execute("""SELECT COUNT(*) FROM invoices WHERE status = 'needs_review'
+                              AND issue_date BETWEEN ? AND ?""", (start, end)).fetchone()[0]
+    notes = []
+    if pending:
+        notes.append(f"{pending} invoice(s) dated in this period still need review and are left out")
+    unknown = [d["number"] for d in docs if any(b["rate"] is None and b["tax_cents"] for b in d["rates"])]
+    if unknown:
+        notes.append("tax rate unknown (lines give no single rate) on: " + ", ".join(unknown))
+    return {
+        "from": start, "to": end, "notes": notes, "documents": docs,
+        "totals": [{"kind": k, "currency": c, "rate": r, **t} for (k, c, r), t in totals.items()],
+        # per line tax, so the summary can differ from invoice totals by a cent per line
+        "items": [{"currency": c, "code": code, "unit": u, "rate": r, "with_tax_id": b2b, **it}
+                  for (c, code, u, r, b2b), it in items.items()],
+    }
+
+
+def invoice_key(number):
+    """'INV/0042' and 'inv-42' compare equal: letters and digits only, leading zeros dropped."""
+    return re.sub(r"[^0-9A-Z]", "", re.sub(r"(?<![0-9])0+(?=[0-9])", "", str(number or "").upper()))
+
+
+def match_filings(conn, data, start, end, source, actor="claude"):
+    """Compare what suppliers reported to the tax authority (India: GSTR-2B) with approved bills.
+    data: [{"supplier_tax_id", "number", "date", "taxable", "tax", "total"}] (or {"invoices": [...]}).
+    Each approved bill with tax, dated in the period, gets a check named after the source: pass when it is
+    in the filing with the same amounts, warn when it is missing or differs, so the bookkeeper sees it."""
+    actor = to_actor(actor)
+    _, _, start, end = period(start, end)
+    if not (start and end):
+        raise ValueError("from and to: the period the filing covers is required")
+    source = str(source or "").strip()
+    if not source:
+        raise ValueError("source: name the filing, e.g. GSTR-2B")
+    rows = data.get("invoices") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise ValueError('expected a list of {"supplier_tax_id", "number", "taxable", "tax", "total"}')
+    filed, errors = {}, []
+    for n, r in enumerate(rows, 1):
+        f = f"invoices[{n}]"
+        try:
+            if not isinstance(r, dict):
+                raise ValueError(f"{f}: expected an object")
+            tid, num = norm_tax_id(r.get("supplier_tax_id")), invoice_key(r.get("number"))
+            if not tid or not num:
+                raise ValueError(f"{f}: supplier_tax_id and number are required")
+            filed[(tid, num)] = {"supplier_tax_id": tid, "number": r.get("number"), "date": to_date(r.get("date"), f"{f}.date"),
+                                 **{k + "_cents": to_cents(r.get(k), f"{f}.{k}") for k in ("taxable", "tax", "total")}}
+        except ValueError as e:
+            errors.append(str(e))
+    if errors:
+        raise ValueError("filing not read:\n  " + "\n  ".join(errors))
+    bills = conn.execute(
+        """SELECT v.id, v.number, v.party, v.issue_date, v.subtotal_cents, v.tax_cents, v.total_cents, p.tax_id
+           FROM invoice_view v JOIN parties p ON p.id = v.party_id
+           WHERE v.kind = 'payable' AND v.status = 'approved' AND v.tax_cents <> 0""").fetchall()
+    found, out = set(), {"matched": [], "differs": [], "not_filed": [], "not_in_books": []}
+    with conn:
+        for b in bills:
+            key = (norm_tax_id(b["tax_id"]), invoice_key(b["number"]))
+            f = filed.get(key) if key[0] else None
+            in_period = start <= b["issue_date"] <= end
+            if not f and not in_period:
+                continue  # an older or later bill: another period's filing covers it
+            bill = {"invoice_id": b["id"], "number": b["number"], "party": b["party"], "issue_date": b["issue_date"],
+                    "tax_cents": b["tax_cents"], "total_cents": b["total_cents"]}
+            if f:
+                found.add(key)
+                diffs = [f"{k} {Decimal(f[k + '_cents']) / 100} filed, {Decimal(b[k + '_cents'] if k != 'taxable' else b['subtotal_cents']) / 100} on the bill"
+                         for k in ("taxable", "tax", "total") if f[k + "_cents"] is not None
+                         and abs(f[k + "_cents"] - (b["subtotal_cents"] if k == "taxable" else b[k + "_cents"])) > 100]
+                result, detail = ("warn", "amounts differ: " + "; ".join(diffs)) if diffs else ("pass", "in the supplier's filing")
+                out["differs" if diffs else "matched"].append({**bill, "filed": f, **({"differences": diffs} if diffs else {})})
+            else:
+                result = "warn"
+                detail = (f"not in the supplier's filing for {start} to {end}"
+                          + ("" if key[0] else "; the vendor has no tax ID in contacts") +
+                          ". Tax on it may not be claimable until the supplier files it")
+                out["not_filed"].append(bill)
+            conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule = ?", (b["id"], source))
+            conn.execute("INSERT INTO invoice_checks(invoice_id, rule, result, detail) VALUES (?,?,?,?)",
+                         (b["id"], source, result, detail))
+        out["not_in_books"] = [f for k, f in filed.items() if k not in found]
+        log(conn, actor, None, "supplier filing matched", {"source": source, "from": start, "to": end,
+                                                          **{k: len(v) for k, v in out.items()}})
+    return {"source": source, "from": start, "to": end, **out}
+
+
 # ---------- reads ----------
 
 def get_row(conn, inv_id):
@@ -1552,6 +1720,11 @@ def main(argv=None):
     # No journal approve command on purpose: a person approves journals, in the dashboard.
     p = sub.add_parser("ledger"); p.add_argument("--from", dest="start"); p.add_argument("--to", dest="end")
     p.add_argument("--account")
+    p = sub.add_parser("taxreport"); p.add_argument("--from", dest="start", required=True)
+    p.add_argument("--to", dest="end", required=True)
+    p = sub.add_parser("taxmatch"); p.add_argument("file", help="JSON, or -")
+    p.add_argument("--from", dest="start", required=True); p.add_argument("--to", dest="end", required=True)
+    p.add_argument("--source", default="GSTR-2B", help="name of the filing (default GSTR-2B)")
     p = sub.add_parser("report"); p.add_argument("which", choices=["trial", "pl", "bs"])
     p.add_argument("--from", dest="start"); p.add_argument("--to", dest="end")
     # No issue command on purpose: a person issues invoices, in the dashboard.
@@ -1641,6 +1814,10 @@ def main(argv=None):
                 out = list_journals(conn, not a.all)
             elif a.cmd == "ledger":
                 out = ledger_entries(conn, a.start, a.end, a.account)
+            elif a.cmd == "taxreport":
+                out = tax_report(conn, a.start, a.end)
+            elif a.cmd == "taxmatch":
+                out = match_filings(conn, json.loads(read_input(a.file)), a.start, a.end, a.source, a.actor)
             elif a.cmd == "report":
                 if a.which == "pl":
                     out = profit_loss(conn, a.start, a.end)
