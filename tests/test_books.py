@@ -760,3 +760,103 @@ class DashboardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CreditNoteTest(unittest.TestCase):
+    tearDown = BooksTest.tearDown
+    customer, draft = BooksTest.customer, BooksTest.draft
+
+    def setUp(self):
+        StatementTest.setUp(self)  # an approved bill of 1416.00 from Acme Supplies, and a company bank account
+        books.set_bank_status(self.conn, self.acct, "verified", "Karan", note="test setup")
+        self.inv = books.issue_invoice(self.conn, self.draft()["id"], "Priya")["invoice"]  # 950 + 21% = 1149.50
+        self.year = datetime.date.today().year
+
+    def note(self, doc_type="credit_note", **data):
+        return books.create_draft(self.conn, {"doc_type": doc_type, "original_id": self.inv["id"], **data})
+
+    def test_partial_credit_note_reduces_balance_aging_ledger_and_tax(self):
+        cn = self.note(lines=[{"description": "Consulting hour not delivered", "quantity": "1", "unit_price": "95",
+                               "tax_rate": "21"}])
+        self.assertEqual((cn["party_id"], cn["total_cents"]),
+                         (self.inv["party_id"], 11495))
+        self.assertEqual(books.get_row(self.conn, self.inv["id"])["balance_cents"], 114950)  # drafts do nothing
+        cn = books.issue_invoice(self.conn, cn["id"], "Priya")["invoice"]
+        self.assertEqual((cn["number"], cn["due_date"], cn["pay_to_account_id"], cn["balance_cents"], cn["payment_state"]),
+                         (f"CN-{self.year}-0001", None, None, 0, "applied"))
+        inv = books.get_row(self.conn, self.inv["id"])
+        self.assertEqual((inv["credited_cents"], inv["balance_cents"], inv["payment_state"], inv["flags"]),
+                         (11495, 103455, "partial", ""))
+        aging = {a["kind"]: a for a in books.summary(self.conn)["aging"]}["receivable"]
+        self.assertEqual((aging["open_cents"], aging["open_invoices"]), (103455, 1))
+        b = {(r["code"]): r["balance_cents"] for r in books.account_balances(self.conn) if r["currency"] == "EUR"}
+        self.assertEqual((b["1100"], b["4000"], b["2100"]), (103455, 85500, 17955))
+        docs = {d["number"]: d for d in books.tax_report(self.conn, "2000-01-01", "2099-12-31")["documents"]}
+        self.assertEqual(docs[cn["number"]]["rates"][0]["tax_cents"], -1995)
+        self.assertEqual(docs[cn["number"]]["original_number"], self.inv["number"])
+        page = books.render_invoice(self.conn, cn["id"])
+        self.assertIn("<h1>Credit note</h1>", page)
+        self.assertIn(f"For invoice {self.inv['number']}", page)
+        self.assertNotIn("Payment</strong>", page)
+        self.assertEqual(books.get_invoice(self.conn, self.inv["id"])["notes_against"][0]["number"], cn["number"])
+
+    def test_full_credit_copies_lines_and_overcredit_is_refunded(self):
+        books.add_payment(self.conn, self.inv["id"], "1149.50", "2026-12-01", actor="Priya")
+        cn = books.issue_invoice(self.conn, self.note()["id"], "Priya")["invoice"]  # no lines: the whole invoice
+        self.assertEqual(cn["total_cents"], 114950)
+        inv = books.get_row(self.conn, self.inv["id"])
+        self.assertEqual(inv["balance_cents"], -114950)
+        self.assertIn("a refund is owed", inv["flags"])
+        books.import_statement(self.conn, self.acct, {"transactions": [
+            {"date": "2026-12-05", "amount": "-1149.50", "currency": "EUR", "description": "Refund"}]})
+        txn = books.list_txns(self.conn)[0]["id"]
+        with self.assertRaisesRegex(ValueError, "money out can only pay a payable"):
+            books.match_txn(self.conn, txn, self.inv["id"], None, "Priya")
+        books.match_txn(self.conn, txn, cn["id"], None, "Priya")
+        self.assertEqual(books.get_row(self.conn, self.inv["id"])["balance_cents"], 0)
+        b = {(r["code"]): r["balance_cents"] for r in books.account_balances(self.conn) if r["currency"] == "EUR"}
+        self.assertEqual((b.get("1100", 0), b.get("4000", 0), b["1000"] + b[f"BANK-{self.acct}"]), (0, 0, 0))
+
+    def test_debit_note_is_owed_on_its_own(self):
+        dn = self.note("debit_note", lines=[{"description": "Extra travel", "unit_price": "40", "tax_rate": "21"}])
+        dn = books.issue_invoice(self.conn, dn["id"], "Priya")["invoice"]
+        self.assertEqual((dn["number"], dn["balance_cents"], dn["original_number"]),
+                         (f"DN-{self.year}-0001", 4840, self.inv["number"]))
+        self.assertIsNotNone(dn["due_date"])
+        self.assertIn("<h1>Debit note</h1>", books.render_invoice(self.conn, dn["id"]))
+        self.assertEqual(books.get_row(self.conn, self.inv["id"])["balance_cents"], 114950)
+
+    def test_note_needs_an_issued_invoice(self):
+        with self.assertRaisesRegex(ValueError, "original_id: the id"):
+            books.create_draft(self.conn, {"doc_type": "credit_note"})
+        other = books.create_draft(self.conn, {"customer": {"id": self.inv["party_id"]},
+                                               "lines": [{"description": "x", "unit_price": "1"}]})
+        with self.assertRaisesRegex(ValueError, "issued here and not void"):
+            books.create_draft(self.conn, {"doc_type": "credit_note", "original_id": other["id"]})
+        cn = self.note()
+        books.set_status(self.conn, self.inv["id"], "rejected", "Priya")
+        with self.assertRaisesRegex(ValueError, "void"):
+            books.issue_invoice(self.conn, cn["id"], "Priya")
+
+    def test_vendor_credit_note_linked_unlinked_and_refunded(self):
+        vcn = {**SAMPLE, "doc_type": "credit_note", "number": "CN-77", "original_number": SAMPLE["number"],
+               "subtotal": "100", "tax": "18", "total": "118", "lines": []}
+        row = books.ingest(self.conn, vcn)
+        self.assertEqual((row["original_id"], row["flags"]), (self.bill["id"], ""))
+        books.set_status(self.conn, row["id"], "approved", "Priya")
+        self.assertEqual(books.get_row(self.conn, self.bill["id"])["balance_cents"], 141600 - 11800)
+        loose = books.ingest(self.conn, {**vcn, "number": "CN-78", "original_number": "NOPE-1"})
+        self.assertIn("WARN original invoice: NOPE-1 is not in the books", loose["flags"])
+        self.assertIn("not linked to the invoice it corrects", loose["flags"])
+        books.set_status(self.conn, loose["id"], "approved", "Priya")
+        loose = books.get_row(self.conn, loose["id"])
+        self.assertEqual((loose["balance_cents"], loose["payment_state"]), (-11800, "open credit"))
+        books.import_statement(self.conn, self.acct, {"transactions": [
+            {"date": "2026-12-05", "amount": "118.00", "currency": loose["currency"], "description": "Refund CN-78"}]})
+        txn = books.list_txns(self.conn)[0]["id"]
+        self.assertEqual(books.suggest_matches(self.conn, txn)[0]["invoice"]["id"], loose["id"])
+        books.match_txn(self.conn, txn, loose["id"], None, "Priya")
+        self.assertEqual(books.get_row(self.conn, loose["id"])["payment_state"], "refunded")
+        cash = {(m["kind"]): m["paid_cents"] for m in books.summary(self.conn)["monthly_cash"]}
+        self.assertEqual(cash["payable"], -11800)
+        self.assertEqual(sum(r["amount_cents"] for r in books.ledger_entries(self.conn)), 0)

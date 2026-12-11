@@ -38,7 +38,9 @@ Follow `tax-returns.md` with these points:
    the next return has them.
 2. Research the GST portal's current GSTR-1 JSON (offline tool) format and the GSTR-3B tables, and check the
    thresholds each time (for example when a B2C inter-state invoice counts as "large"). Save the mapping in the
-   India rules under `returns`, with sources.
+   India rules under `returns`, with sources. Credit and debit notes (`doc_type`, with `original_number`) go in the
+   credit/debit note tables (CDNR for customers with a GSTIN, CDNUR otherwise), not with invoices; their amounts in
+   the report are negative for credit notes.
 3. Write the files next to the database, e.g. `books/returns/GSTR1-2026-11.json`, and show the totals per table.
 4. GSTR-3B input tax credit: base it on bills that matched GSTR-2B (below), and say which were left out and why.
 
@@ -81,5 +83,5 @@ Never register e-invoices, generate e-way bills, or type portal credentials your
 
 ## Not supported yet
 
-TDS and TCS, reversing input tax credit when a supplier is not paid within 180 days, credit and debit notes, and
-the annual return (GSTR-9). If the user needs one, say so plainly instead of improvising it in the books.
+TDS and TCS, reversing input tax credit when a supplier is not paid within 180 days, matching supplier credit
+notes against GSTR-2B, and the annual return (GSTR-9). If the user needs one, say so plainly instead of improvising it in the books.

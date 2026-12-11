@@ -17,7 +17,11 @@ CREATE TABLE IF NOT EXISTS company (
                                    -- are added to older databases by books.migrate().
   invoice_prefix  TEXT NOT NULL DEFAULT 'INV-{year}-',  -- {year} becomes the year an invoice is issued
   next_invoice_no INTEGER NOT NULL DEFAULT 1,
-  peppol_id       TEXT             -- Peppol participant "scheme:id", e.g. 0106:12345678 or 0192:923609016
+  peppol_id       TEXT,            -- Peppol participant "scheme:id", e.g. 0106:12345678 or 0192:923609016
+  credit_note_prefix  TEXT NOT NULL DEFAULT 'CN-{year}-',
+  next_credit_note_no INTEGER NOT NULL DEFAULT 1,
+  debit_note_prefix   TEXT NOT NULL DEFAULT 'DN-{year}-',
+  next_debit_note_no  INTEGER NOT NULL DEFAULT 1
 );
 
 -- Contacts: customers, vendors, or both.
@@ -63,6 +67,10 @@ CREATE TABLE IF NOT EXISTS invoices (
   account_code   TEXT,   -- ledger account for the amount before tax; NULL = 4000 Sales or 5000 Purchases
   reverse_charge INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1)),  -- the buyer accounts for the tax
   e_invoice      TEXT,   -- JSON: what a tax authority's e-invoice / e-way bill system returned (India: IRN, QR)
+  -- A credit note lowers what is owed on the invoice it corrects; a debit note adds a charge and is owed itself.
+  -- Amounts on both are stored positive, like an invoice; the views and reports apply the sign.
+  doc_type       TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note')),
+  original_id    INTEGER REFERENCES invoices(id),  -- the invoice a note corrects; NULL for a credit not tied to one
   UNIQUE (kind, party_id, number)
 );
 
@@ -215,19 +223,35 @@ CREATE INDEX IF NOT EXISTS idx_journal_lines ON journal_lines(journal_id);
 
 -- One row per invoice with paid amount, balance, overdue days and review flags.
 DROP VIEW IF EXISTS invoice_view;
+-- A credit note tied to an invoice is applied to it: the invoice's balance drops by what the credit note has not
+-- already refunded, and the credit note's own balance is 0. A credit note tied to no invoice is an open credit
+-- (negative balance) until it is refunded.
 CREATE VIEW invoice_view AS
+WITH paid AS (SELECT invoice_id, SUM(amount_cents) AS cents FROM payments GROUP BY invoice_id),
+credited AS (SELECT c.original_id, SUM(c.total_cents - COALESCE(pd.cents, 0)) AS cents
+             FROM invoices c LEFT JOIN paid pd ON pd.invoice_id = c.id
+             WHERE c.doc_type = 'credit_note' AND c.status = 'approved' AND c.original_id IS NOT NULL
+             GROUP BY c.original_id),
+i AS (SELECT inv.*, COALESCE(pd.cents, 0) AS paid, COALESCE(cr.cents, 0) AS credited,
+        CASE WHEN inv.doc_type <> 'credit_note' THEN inv.total_cents - COALESCE(pd.cents, 0) - COALESCE(cr.cents, 0)
+             WHEN inv.original_id IS NULL THEN COALESCE(pd.cents, 0) - inv.total_cents
+             ELSE 0 END AS balance
+      FROM invoices inv LEFT JOIN paid pd ON pd.invoice_id = inv.id LEFT JOIN credited cr ON cr.original_id = inv.id)
 SELECT
   i.id, i.kind, p.name AS party, i.number, i.issue_date, i.due_date, i.currency,
   i.subtotal_cents, i.tax_cents, i.total_cents,
-  COALESCE(pay.paid, 0)                 AS paid_cents,
-  i.total_cents - COALESCE(pay.paid, 0) AS balance_cents,
+  i.paid AS paid_cents, i.credited AS credited_cents, i.balance AS balance_cents,
+  i.doc_type, i.original_id, o.number AS original_number,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
   i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code, i.reverse_charge, i.e_invoice,
-  CASE WHEN COALESCE(pay.paid, 0) = 0 THEN 'unpaid'
-       WHEN COALESCE(pay.paid, 0) < i.total_cents THEN 'partial'
-       ELSE 'paid' END AS payment_state,
-  CASE WHEN i.due_date IS NOT NULL AND i.total_cents - COALESCE(pay.paid, 0) > 0
+  CASE WHEN i.doc_type = 'credit_note' THEN CASE WHEN i.original_id IS NOT NULL THEN 'applied'
+                                                  WHEN i.balance < 0 THEN 'open credit' ELSE 'refunded' END
+       WHEN i.balance <= 0 AND i.paid = 0 THEN 'credited'
+       WHEN i.balance <= 0 THEN 'paid'
+       WHEN i.paid + i.credited = 0 THEN 'unpaid'
+       ELSE 'partial' END AS payment_state,
+  CASE WHEN i.due_date IS NOT NULL AND i.balance > 0
        THEN MAX(0, CAST(julianday('now', 'localtime') - julianday(i.due_date) AS INTEGER))
   END AS days_overdue,
   TRIM(
@@ -235,7 +259,14 @@ SELECT
     CASE WHEN li.n > 0 AND li.sum_amount <> i.subtotal_cents THEN 'line items do not add up to subtotal; ' ELSE '' END ||
     CASE WHEN li.bad > 0 THEN 'a line amount is not quantity x unit price; ' ELSE '' END ||
     CASE WHEN i.due_date < i.issue_date THEN 'due date is before issue date; ' ELSE '' END ||
-    CASE WHEN COALESCE(pay.paid, 0) > i.total_cents THEN 'overpaid; ' ELSE '' END ||
+    CASE WHEN i.doc_type <> 'credit_note' AND i.balance < 0 THEN 'payments and credit notes are more than the total: a refund is owed; '
+         WHEN i.doc_type = 'credit_note' AND i.balance > 0 THEN 'refunded more than the credit note; ' ELSE '' END ||
+    CASE WHEN i.doc_type <> 'invoice' AND i.original_id IS NULL AND i.status = 'needs_review'
+         THEN 'not linked to the invoice it corrects; ' ELSE '' END ||
+    CASE WHEN o.id IS NOT NULL AND (o.kind <> i.kind OR o.party_id <> i.party_id OR o.currency <> i.currency)
+         THEN 'the invoice it corrects has another customer, vendor or currency; ' ELSE '' END ||
+    CASE WHEN o.id IS NOT NULL AND o.status <> 'approved' AND i.status <> 'rejected'
+         THEN 'the invoice it corrects is not approved; ' ELSE '' END ||
     CASE WHEN i.total_cents <= 0 THEN 'total is zero or negative; ' ELSE '' END ||
     CASE WHEN i.side_check = 'unconfirmed' AND i.status = 'needs_review' THEN 'payable or receivable not confirmed against your company details; ' ELSE '' END ||
     CASE WHEN ba.status = 'retired' THEN 'asks for payment to a retired bank account; '
@@ -245,22 +276,21 @@ SELECT
          WHEN ba.status = 'unverified' THEN 'bank account not verified yet; '
          ELSE '' END ||
     COALESCE(ck.issues || '; ', '') ||
-    CASE WHEN i.issue_state = 'draft' AND NOT EXISTS (
+    CASE WHEN i.issue_state = 'draft' AND i.doc_type <> 'credit_note' AND NOT EXISTS (
            SELECT 1 FROM bank_accounts WHERE party_id IS NULL AND status = 'verified')
          THEN 'no verified bank account of yours to print on it; ' ELSE '' END ||
     CASE WHEN (SELECT country FROM company) IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM country_rules r WHERE r.country = (SELECT country FROM company))
          THEN 'no tax rules saved for ' || (SELECT country FROM company) || ' yet, so tax was not checked; ' ELSE '' END,
   '; ') AS flags
-FROM invoices i
+FROM i
 JOIN parties p ON p.id = i.party_id
+LEFT JOIN invoices o ON o.id = i.original_id
 LEFT JOIN bank_accounts ba ON ba.id = i.pay_to_account_id
 LEFT JOIN (SELECT invoice_id, group_concat(
              UPPER(result) || ' ' || rule || COALESCE(': ' || detail, ''), '; ') AS issues
            FROM invoice_checks WHERE result IN ('warn', 'fail') GROUP BY invoice_id) ck
   ON ck.invoice_id = i.id
-LEFT JOIN (SELECT invoice_id, SUM(amount_cents) AS paid FROM payments GROUP BY invoice_id) pay
-  ON pay.invoice_id = i.id
 LEFT JOIN (
   SELECT invoice_id, COUNT(*) AS n, SUM(amount_cents) AS sum_amount,
          SUM(quantity IS NOT NULL AND unit_price_cents IS NOT NULL
@@ -269,6 +299,7 @@ LEFT JOIN (
   ON li.invoice_id = i.id;
 
 -- Open balances of approved invoices by age. Grouped by currency so amounts are never mixed.
+-- Open credits (credit notes not tied to an invoice, refunds owed) are negative and count as current.
 DROP VIEW IF EXISTS aging;
 CREATE VIEW aging AS
 SELECT kind, currency,
@@ -280,22 +311,23 @@ SELECT kind, currency,
   SUM(balance_cents) AS open_cents,
   COUNT(*) AS open_invoices
 FROM invoice_view
-WHERE status = 'approved' AND balance_cents > 0
+WHERE status = 'approved' AND balance_cents <> 0
 GROUP BY kind, currency;
 
 -- Amount invoiced per month (approved only).
 DROP VIEW IF EXISTS monthly_billed;
 CREATE VIEW monthly_billed AS
 SELECT substr(issue_date, 1, 7) AS month, kind, currency,
-       COUNT(*) AS invoices, SUM(total_cents) AS billed_cents
+       COUNT(*) AS invoices, SUM(CASE doc_type WHEN 'credit_note' THEN -total_cents ELSE total_cents END) AS billed_cents
 FROM invoice_view WHERE status = 'approved'
 GROUP BY 1, 2, 3;
 
--- Cash actually moved per month: receivable payments are money in, payable payments money out.
+-- Cash actually moved per month: receivable payments are money in, payable payments money out; refunds of
+-- credit notes count against them.
 DROP VIEW IF EXISTS monthly_cash;
 CREATE VIEW monthly_cash AS
 SELECT substr(pm.paid_on, 1, 7) AS month, i.kind, i.currency,
-       SUM(pm.amount_cents) AS paid_cents
+       SUM(CASE i.doc_type WHEN 'credit_note' THEN -pm.amount_cents ELSE pm.amount_cents END) AS paid_cents  -- refunds
 FROM payments pm JOIN invoices i ON i.id = pm.invoice_id
 WHERE i.status = 'approved'
 GROUP BY 1, 2, 3;
@@ -326,13 +358,14 @@ FROM bank_accounts WHERE party_id IS NULL;
 -- The double-entry ledger, worked out from the books: debits > 0, credits < 0.
 -- Every source posts balanced amounts in one currency, so each currency balances on its own.
 --   approved invoice   receivable: AR / sales + output tax     payable: expense + input tax / AP
+--                      a credit note posts the reverse, and a refund of one the reverse of a payment
 --   payment            to BANK-<id> when matched to a bank line, else 1000 Cash
 --   bank line          the part not matched to a payment, against its account or 1900 Suspense
 --   approved journal   as entered
 DROP VIEW IF EXISTS ledger;
 CREATE VIEW ledger AS
-WITH inv AS (SELECT * FROM invoices WHERE status = 'approved'),
-pay AS (SELECT pm.*, i.kind, i.currency, i.number, t.account_id
+WITH inv AS (SELECT *, CASE doc_type WHEN 'credit_note' THEN -1 ELSE 1 END AS sg FROM invoices WHERE status = 'approved'),
+pay AS (SELECT pm.*, i.kind, i.currency, i.number, i.sg, t.account_id
         FROM payments pm JOIN inv i ON i.id = pm.invoice_id
         LEFT JOIN bank_transactions t ON t.id = pm.bank_txn_id),
 bank_rest AS (  -- the signed part of each bank line that no payment on an approved invoice explains
@@ -344,23 +377,23 @@ bank_rest AS (  -- the signed part of each bank line that no payment on an appro
 rows AS (
   SELECT issue_date AS entry_date, 'invoice' AS source, id AS source_id, number AS memo, currency,
          CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END AS account_code,
-         CASE kind WHEN 'receivable' THEN total_cents ELSE -total_cents END AS amount_cents FROM inv
+         sg * CASE kind WHEN 'receivable' THEN total_cents ELSE -total_cents END AS amount_cents FROM inv
   UNION ALL
   SELECT issue_date, 'invoice', id, number, currency,
          COALESCE(account_code, CASE kind WHEN 'receivable' THEN '4000' ELSE '5000' END),
-         CASE kind WHEN 'receivable' THEN tax_cents - total_cents ELSE total_cents - tax_cents END FROM inv
+         sg * CASE kind WHEN 'receivable' THEN tax_cents - total_cents ELSE total_cents - tax_cents END FROM inv
   UNION ALL
   SELECT issue_date, 'invoice', id, number, currency,
          CASE kind WHEN 'receivable' THEN '2100' ELSE '1200' END,
-         CASE kind WHEN 'receivable' THEN -tax_cents ELSE tax_cents END FROM inv
+         sg * CASE kind WHEN 'receivable' THEN -tax_cents ELSE tax_cents END FROM inv
   UNION ALL
   SELECT paid_on, 'payment', id, number, currency,
          COALESCE('BANK-' || account_id, '1000'),
-         CASE kind WHEN 'receivable' THEN amount_cents ELSE -amount_cents END FROM pay
+         sg * CASE kind WHEN 'receivable' THEN amount_cents ELSE -amount_cents END FROM pay
   UNION ALL
   SELECT paid_on, 'payment', id, number, currency,
          CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END,
-         CASE kind WHEN 'receivable' THEN -amount_cents ELSE amount_cents END FROM pay
+         sg * CASE kind WHEN 'receivable' THEN -amount_cents ELSE amount_cents END FROM pay
   UNION ALL
   SELECT booked_on, 'bank', id, memo, currency, 'BANK-' || account_id, rest FROM bank_rest
   UNION ALL

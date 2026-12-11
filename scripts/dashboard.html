@@ -35,7 +35,7 @@
   .link { border: 0; background: none; padding: 0; font: inherit; color: var(--acc); cursor: pointer; text-decoration: underline; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--hover); }
   .pill.needs_review, .pill.overdue { background: var(--warn-bg); color: var(--warn); }
-  .pill.approved, .pill.paid { background: var(--acc-bg); color: var(--acc); }
+  .pill.approved, .pill.paid, .pill.credited, .pill.applied, .pill.refunded { background: var(--acc-bg); color: var(--acc); }
   .pill.rejected { text-decoration: line-through; }
   .flag { color: var(--warn); }
   .empty { padding: 32px; text-align: center; color: var(--mut); background: var(--card); border: 1px solid var(--line); }
@@ -108,7 +108,8 @@ const money = (c, cur) => {
   try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD" }).format(c / 100); }
   catch { return dec(c) + " " + esc(cur); }
 };
-const docType = i => i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill";
+const docType = i => ({credit_note: "Credit note", debit_note: "Debit note"})[i.doc_type]
+  || (i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill");
 const today = () => new Date().toLocaleDateString("en-CA");
 // Accounts an invoice or bank line can go to; control and bank accounts are posted automatically.
 const postable = () => (state.accounts || []).filter(a => !["1100", "1200", "2000", "2100"].includes(a.code) && !a.code.startsWith("BANK-"));
@@ -291,6 +292,8 @@ const tabs = {
           value="${esc(c.tax_regime)}" placeholder="e.g. GST registered, regular scheme; sells to businesses and consumers"></label>
         ${f("invoice_prefix", "Invoice number prefix ({year} = year, {fy} = financial year like 2026-27)")}
         ${f("next_invoice_no", "Next invoice number", "number")}
+        ${f("credit_note_prefix", "Credit note number prefix")}${f("next_credit_note_no", "Next credit note number", "number")}
+        ${f("debit_note_prefix", "Debit note number prefix")}${f("next_debit_note_no", "Next debit note number", "number")}
         ${f("peppol_id", "Peppol ID (scheme:id, e.g. 0106:12345678)", "text", "wide")}
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
@@ -344,12 +347,15 @@ function renderDetail(d) {
     `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
   aside.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-      <div><strong>${i.kind === "payable" ? docType(i) + " from" : "Invoice to"} ${esc(i.party)}</strong><br>
+      <div><strong>${docType(i)} ${i.kind === "payable" ? "from" : "to"} ${esc(i.party)}</strong><br>
         <span class="bar" style="margin:0">#${esc(i.number)} · ${statusPills(i)}</span></div>
       <button class="btn" id="close" aria-label="Close details">✕</button>
     </div>
     ${i.source_file ? `<p><a href="/files/${encodeURIComponent(i.source_file)}" target="_blank" rel="noopener">Open original file (${esc(i.source_file)})</a></p>` : `<p class="bar">No original file attached.</p>`}
     ${i.flags ? `<div class="flags">⚠ ${esc(i.flags)}</div>` : ""}
+    ${d.original ? `<p>Corrects <button class="link" data-id="${d.original.id}">${esc(d.original.number)}</button> of ${esc(d.original.issue_date)}</p>` : ""}
+    ${d.notes_against.length ? `<p>${d.notes_against.map(n => `${docType(n)} <button class="link" data-id="${n.id}">${esc(n.number)}</button>
+      ${money(n.total_cents, i.currency)}${n.status === "approved" ? "" : ` (${esc(n.status.replace("_", " "))})`}`).join("<br>")}</p>` : ""}
     ${d.pay_to ? `<h2 style="margin-top:4px">${i.kind === "payable" ? "Pay to" : "Your account on this invoice"}</h2>
       ${bankCard(d.pay_to, false)}
       ${d.pay_to.status !== "verified" ? `<p class="bar" style="display:block">Verify it from
@@ -566,7 +572,7 @@ function draftEditor(d) {
       <strong>total ${money(i.total_cents, i.currency)}</strong></p>` : ""}
     <div class="actions wide"><button class="btn" type="submit">${i.id ? "Save draft" : "Create draft"}</button>
       ${i.id ? `<a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Preview</a>
-        <button class="btn primary" type="button" id="issue">Issue invoice</button>
+        <button class="btn primary" type="button" id="issue">Issue ${docType(i).toLowerCase()}</button>
         <button class="btn danger" type="button" data-status="rejected">Discard</button>` : ""}</div>
   </form>
   ${i.id ? `<p class="bar" style="display:block">Save before issuing. Issuing gives it the next number and today's date, and locks it.</p>` : ""}`;
@@ -577,8 +583,8 @@ function ownInvoiceHtml(d) {
   if (i.issue_state === "draft" && i.status !== "rejected") return draftEditor(d);
   if (i.issue_state === "draft") return `<p>Discarded draft.</p>
     <div class="actions"><button class="btn" data-status="needs_review">Restore draft</button></div>`;
-  const mail = i.party_email ? `mailto:${encodeURIComponent(i.party_email)}?subject=${encodeURIComponent(`Invoice ${i.number} from ${co}`)}` +
-    `&body=${encodeURIComponent(`Hello,\n\nPlease find attached invoice ${i.number} for ${money(i.total_cents, i.currency)}` +
+  const mail = i.party_email ? `mailto:${encodeURIComponent(i.party_email)}?subject=${encodeURIComponent(`${docType(i)} ${i.number} from ${co}`)}` +
+    `&body=${encodeURIComponent(`Hello,\n\nPlease find attached ${docType(i).toLowerCase()} ${i.number} for ${money(i.total_cents, i.currency)}` +
     `${i.due_date ? `, due ${i.due_date}` : ""}.\n\nKind regards,\n${co}`)}` : "";
   const ei = i.e_invoice ? JSON.parse(i.e_invoice) : {};
   return `${ei.irn || ei.ewb_no ? `<div class="bank">${ei.irn ? `IRN <span class="num-id" style="word-break:break-all">${esc(ei.irn)}</span>
@@ -625,8 +631,9 @@ function bindDraft(aside, id) {
   };
   const issue = form.querySelector("#issue");
   if (issue) issue.onclick = () => {
-    if (confirm("Issue this invoice? It gets the next number and today's date, and cannot be changed afterwards."))
-      write(`/api/invoices/${id}/issue`, {}, "Invoice issued");
+    const what = issue.textContent.replace("Issue ", "");
+    if (confirm(`Issue this ${what}? It gets the next number and today's date, and cannot be changed afterwards.`))
+      write(`/api/invoices/${id}/issue`, {}, `${what[0].toUpperCase() + what.slice(1)} issued`);
   };
 }
 

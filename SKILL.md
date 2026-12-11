@@ -178,7 +178,13 @@ Rules for extraction:
 **UBL / Peppol e-invoices:** if the user gives you an XML e-invoice (UBL, Peppol BIS), do not read it yourself:
 `books.py ublimport FILE` copies it into the invoices folder and saves it for review exactly as the file says.
 Then report it like any other invoice and add tax checks with `books.py taxcheck` if the rules call for them.
-Credit notes are refused (not supported yet).
+UBL credit notes are refused (not supported yet): read the PDF instead.
+
+**Credit notes and debit notes received:** ingest them like a bill, with `"doc_type": "credit_note"` (or
+`"debit_note"`) and `"original_number"`: the number of the bill it corrects, as printed. Amounts stay positive, as
+printed. Once approved, a credit note lowers that bill's balance. If the original is not in the books it is saved
+unlinked with a warning; an approved unlinked credit note is an open credit until the vendor refunds it (match the
+refund on a bank line) or the user decides what to do.
 
 When `ingest` refuses an invoice it lists every problem. Fix the ones that are your extraction
 mistakes and run it again. If it says `duplicate`, do not change the number to get around it:
@@ -256,8 +262,16 @@ When the user asks you to invoice a customer:
    **draft** for the user to send, or send it only after the user has approved that exact recipient and text.
    Then record it: `books.py sent ID --to customer@example.com`.
 
-Issued invoices cannot be edited. A mistake is fixed by voiding it in the dashboard and issuing a new one
-(credit notes are not supported yet).
+Issued invoices cannot be edited. To correct one, draft a **credit note** against it:
+`{"doc_type": "credit_note", "original_id": 12}` with the lines being credited (amounts positive), or no lines to
+credit the whole invoice. Customer, currency, place of supply, tax split and reverse charge are copied from the
+invoice. For an extra charge, draft a **debit note** the same way (`"doc_type": "debit_note"`, lines required); it
+is owed on its own, with its own due date. A person issues both, and each has its own number series (company
+`credit_note_prefix` / `next_credit_note_no`, `debit_note_prefix` / `next_debit_note_no`, default `CN-{year}-` and
+`DN-{year}-`). An issued credit note lowers the invoice's balance; if it was already paid, the invoice shows a
+refund is owed, and the refund is matched to the credit note from the bank line. Voiding is still right for an
+invoice issued by mistake and never sent, where the country allows it. Peppol export of credit notes is not
+supported yet.
 
 Where invoices must be registered with the tax authority (India: IRN, see `reference/india.md`), `books.py show ID`
 gives everything for the upload file, and `books.py einvoice ID field=value ...` saves what the authority returns

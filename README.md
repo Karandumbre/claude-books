@@ -174,7 +174,7 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 ## What it does not do
 
-It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Credit notes are not supported yet,
+It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Peppol credit notes are not supported yet (credit notes are printed),
 and e-invoices are sent or uploaded by you: there is no direct Peppol or tax portal connection. It keeps a double-entry ledger with profit and loss and a balance
 sheet and prepares tax return data, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
 handle several companies. Statement matching needs the same currency on both sides (no FX), and lines

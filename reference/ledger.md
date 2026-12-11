@@ -9,7 +9,8 @@ invoices, payments, bank lines and approved journal entries, so it always balanc
 | --- | --- | --- |
 | Approved bill | expense account (amount before tax), 1200 input tax | 2000 Accounts payable |
 | Approved invoice | 1100 Accounts receivable | sales account, 2100 output tax |
-| Payment | BANK-id if matched to a bank line, else 1000 Cash | (reverse of the above) |
+| Approved credit note | the reverse of the bill or invoice it corrects | |
+| Payment | BANK-id if matched to a bank line, else 1000 Cash | (reverse of the above; a credit note refund the other way) |
 | Bank line, part not matched | its account, or 1900 Suspense | the bank, or the reverse |
 
 - Chart of accounts: `books.py accounts`. The system accounts (1000, 1100, 1200, 1900, 2000, 2100, 3000, 4000,

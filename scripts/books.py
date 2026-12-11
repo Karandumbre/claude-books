@@ -55,9 +55,11 @@ STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
             "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account", "reverse_charge")
 ROLES = ("customer", "vendor", "both")
+DOC_TYPES = ("invoice", "credit_note", "debit_note")
+DOC_TITLES = {"invoice": "Invoice", "credit_note": "Credit note", "debit_note": "Debit note"}
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
                   "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no",
-                  "peppol_id")
+                  "peppol_id", "credit_note_prefix", "next_credit_note_no", "debit_note_prefix", "next_debit_note_no")
 CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
                   "payment_terms_days", "currency", "notes", "peppol_id")
@@ -80,9 +82,13 @@ NEW_COLUMNS = {
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
                  ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT"),
                  ("account_code", "TEXT"),
-                 ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT")],
+                 ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT"),
+                 ("doc_type", "TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note'))"),
+                 ("original_id", "INTEGER REFERENCES invoices(id)")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
-                ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT")],
+                ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT"),
+                ("credit_note_prefix", "TEXT NOT NULL DEFAULT 'CN-{year}-'"), ("next_credit_note_no", "INTEGER NOT NULL DEFAULT 1"),
+                ("debit_note_prefix", "TEXT NOT NULL DEFAULT 'DN-{year}-'"), ("next_debit_note_no", "INTEGER NOT NULL DEFAULT 1")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
     "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
     "bank_transactions": [("account_code", "TEXT")],
@@ -325,6 +331,12 @@ def ingest(conn, data, actor="claude"):
     place = str(data.get("place_of_supply") or "").strip() or None
     split = check(lambda: clean_split(data.get("tax_split")))
     reverse = check(lambda: to_flag(data.get("reverse_charge"), "reverse_charge")) or 0
+    doc_type = data.get("doc_type") or "invoice"
+    if doc_type not in DOC_TYPES:
+        errors.append(f"doc_type: one of {', '.join(DOC_TYPES)}")
+    original_number = str(data.get("original_number") or "").strip() or None
+    if original_number and doc_type == "invoice":
+        errors.append("original_number: only on a credit note or debit note")
     paid = data.get("paid")
     if paid is not None:  # the document shows it is already paid, e.g. a receipt paid in cash
         if not isinstance(paid, dict) or not str(paid.get("method") or "").strip():
@@ -380,13 +392,18 @@ def ingest(conn, data, actor="claude"):
                            (kind, pid, number)).fetchone()
         if dup:
             raise ValueError(f"duplicate: {kind} {number} from {party} already exists as invoice id {dup[0]}")
+        original = conn.execute(
+            """SELECT id FROM invoices WHERE kind = ? AND party_id = ? AND doc_type <> 'credit_note' AND number = ?""",
+            (kind, pid, original_number)).fetchone() if original_number else None
+        if original_number and not original:  # stored unlinked; the bookkeeper links or rejects it in review
+            tax_checks.append(("original invoice", "warn", f"{original_number} is not in the books", None))
         cur = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency,
                  subtotal_cents, tax_cents, total_cents, source_file, notes, side_check, account_code,
-                 place_of_supply, tax_split, reverse_charge)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 place_of_supply, tax_split, reverse_charge, doc_type, original_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check,
-             account, place, json.dumps(split) if split else None, reverse))
+             account, place, json.dumps(split) if split else None, reverse, doc_type, original and original[0]))
         inv_id = cur.lastrowid
         conn.executemany(
             """INSERT INTO line_items(invoice_id, description, quantity, unit_price_cents, amount_cents, tax_rate, item_code,
@@ -534,16 +551,17 @@ def clean_field(key, value):
         if value not in ROLES:
             raise ValueError("role: one of customer, vendor, both")
         return value
-    if key == "next_invoice_no":
+    if key in ("next_invoice_no", "next_credit_note_no", "next_debit_note_no"):
         try:
             n = int(value)
         except (TypeError, ValueError):
-            raise ValueError(f"next_invoice_no: a whole number: {value!r}")
+            raise ValueError(f"{key}: a whole number: {value!r}")
         if n < 1:
-            raise ValueError("next_invoice_no: 1 or more")
+            raise ValueError(f"{key}: 1 or more")
         return n
-    if key == "invoice_prefix":
-        return str(value or "").strip() or "INV-{year}-"
+    if key in ("invoice_prefix", "credit_note_prefix", "debit_note_prefix"):
+        return str(value or "").strip() or {"invoice_prefix": "INV-{year}-", "credit_note_prefix": "CN-{year}-",
+                                           "debit_note_prefix": "DN-{year}-"}[key]
     if key == "payment_terms_days":
         if value in (None, ""):
             return None
@@ -955,6 +973,27 @@ def create_draft(conn, data, actor="claude"):
         except (ValueError, LookupError) as e:
             errors.append(str(e).strip("'\""))
 
+    doc_type = data.get("doc_type") or "invoice"
+    original = None
+    if doc_type not in DOC_TYPES:
+        errors.append(f"doc_type: one of {', '.join(DOC_TYPES)}")
+    elif doc_type != "invoice":  # a note copies the customer, currency and tax treatment of the invoice it corrects
+        original = check(lambda: get_row(conn, int(data.get("original_id") or 0)))
+        if original and (original["kind"] != "receivable" or original["issue_state"] != "issued"
+                         or original["status"] != "approved" or original["doc_type"] != "invoice"):
+            errors.append("original_id: an invoice issued here and not void")
+            original = None
+        if original:  # a credit note without lines credits the whole invoice
+            data = {"customer": {"id": original["party_id"]}, "currency": original["currency"],
+                    "place_of_supply": original["place_of_supply"], "reverse_charge": original["reverse_charge"],
+                    "tax_split": json.loads(original["tax_split"]) if original["tax_split"] else None,
+                    "lines": [{"description": l["description"], "quantity": l["quantity"],
+                               "unit_price": Decimal(l["unit_price_cents"]) / 100 if l["unit_price_cents"] is not None
+                               else Decimal(l["amount_cents"]) / 100, "tax_rate": l["tax_rate"], "code": l["item_code"],
+                               "unit": l["unit"]} for l in get_invoice(conn, original["id"])["lines"]]
+                    if doc_type == "credit_note" else None} | {k: v for k, v in data.items() if v is not None}
+        elif not any(e.startswith("original_id") for e in errors):
+            errors.append("original_id: the id of the invoice this note corrects")
     customer = data.get("customer")
     if not isinstance(customer, dict) or not (customer.get("id") or str(customer.get("name") or "").strip()):
         errors.append('customer: {"id": contact id} or {"name": ..., "tax_id": ..., "address": ..., "country": ...}')
@@ -977,10 +1016,11 @@ def create_draft(conn, data, actor="claude"):
         pid = upsert_party(conn, {"name": contact["name"]} if contact else customer, "receivable")
         inv_id = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency, subtotal_cents,
-                 tax_cents, total_cents, notes, issue_state, tax_scenario, place_of_supply, tax_split, reverse_charge)
-               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?, ?, ?, ?)""",
+                 tax_cents, total_cents, notes, issue_state, tax_scenario, place_of_supply, tax_split, reverse_charge,
+                 doc_type, original_id)
+               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?, ?, ?, ?, ?, ?)""",
             (pid, f"DRAFT-{os.urandom(6).hex()}", issue_date, due_date, currency, notes, scenario, place,
-             json.dumps(split) if split else None, reverse)).lastrowid
+             json.dumps(split) if split else None, reverse, doc_type, original and original["id"])).lastrowid
         conn.execute("UPDATE invoices SET number = ? WHERE id = ?", (f"DRAFT-{inv_id}", inv_id))
         total = store_lines(conn, inv_id, rows)
         write_checks(conn, inv_id, tax_checks, scenario)
@@ -1024,19 +1064,23 @@ def issue_invoice(conn, inv_id, actor):
         raise ValueError("only an open draft can be issued")
     if not conn.execute("SELECT 1 FROM line_items WHERE invoice_id = ?", (inv_id,)).fetchone():
         raise ValueError("add at least one line first")
+    if row["original_id"] and get_row(conn, row["original_id"])["status"] != "approved":
+        raise ValueError("the invoice this note corrects is void")
     company = get_company(conn)
     today = datetime.date.today()
-    number = invoice_prefix(company["invoice_prefix"], today) + str(company["next_invoice_no"]).zfill(4)
+    series = row["doc_type"]
+    number = invoice_prefix(company[f"{series}_prefix"], today) + str(company[f"next_{series}_no"]).zfill(4)
     if conn.execute("SELECT 1 FROM invoices WHERE kind = 'receivable' AND number = ?", (number,)).fetchone():
-        raise ValueError(f"invoice number {number} is already used; change the next invoice number in Settings")
+        raise ValueError(f"number {number} is already used; change the next {series.replace('_', ' ')} number in Settings")
     terms = conn.execute("SELECT payment_terms_days FROM parties WHERE id = ?", (row["party_id"],)).fetchone()[0]
-    due = row["due_date"] or (str(today + datetime.timedelta(days=terms)) if terms is not None else None)
-    acct = our_bank_account(conn, row["currency"])
+    due = None if series == "credit_note" else row["due_date"] or (
+        str(today + datetime.timedelta(days=terms)) if terms is not None else None)
+    acct = None if series == "credit_note" else our_bank_account(conn, row["currency"])
     with conn:
         conn.execute("""UPDATE invoices SET number = ?, issue_date = ?, due_date = ?, issue_state = 'issued',
                           status = 'approved', pay_to_account_id = ? WHERE id = ?""",
                      (number, today.isoformat(), due, acct and acct["id"], inv_id))
-        conn.execute("UPDATE company SET next_invoice_no = next_invoice_no + 1 WHERE id = 1")
+        conn.execute(f"UPDATE company SET next_{series}_no = next_{series}_no + 1 WHERE id = 1")
         log(conn, actor, inv_id, "issued", {"number": number, "was": row["number"]})
     return get_invoice(conn, inv_id)
 
@@ -1080,7 +1124,11 @@ def render_invoice(conn, inv_id):
 {f"<div>E-way bill: {e(ei['ewb_no'])}{' · ' + e(ei['ewb_date']) if ei.get('ewb_date') else ''}"
  f"{' · valid until ' + e(ei['ewb_valid_until']) if ei.get('ewb_valid_until') else ''}</div>" if ei.get('ewb_no') else ''}
 {'' if qr or not ei.get('irn') else '<div class="mut">QR code image not saved yet</div>'}</div></div>""" if ei else "")
-    banner = ("DRAFT: not a valid invoice" if i["issue_state"] == "draft"
+    title = DOC_TITLES[i["doc_type"]]
+    title = rules.get("invoice_title") or title if i["doc_type"] == "invoice" else rules.get(f"{i['doc_type']}_title") or title
+    if i["doc_type"] == "credit_note":
+        acct = None  # nothing to pay
+    banner = (f"DRAFT: not a valid {DOC_TITLES[i['doc_type']].lower()}" if i["issue_state"] == "draft"
               else "VOID" if i["status"] == "rejected" else "")
     lines_html = "".join(
         f"<tr><td>{e(r[0])}</td>{f'<td>{e(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}{' ' + e(r[6]) if r[6] else ''}</td>"
@@ -1117,7 +1165,8 @@ def render_invoice(conn, inv_id):
     {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
     {f"<div>Registration: {e(co['registration_no'])}</div>" if co.get('registration_no') else ''}
     {f"<div>{e(co['email'])}</div>" if co.get('email') else ''}</div>
-  <div style="text-align:right"><h1>{e(rules.get('invoice_title') or 'Invoice')}</h1><div><strong>{e(i['number'])}</strong></div>
+  <div style="text-align:right"><h1>{e(title)}</h1><div><strong>{e(i['number'])}</strong></div>
+    {f"<div>For invoice {e(d['original']['number'])} of {e(d['original']['issue_date'])}</div>" if d['original'] else ''}
     <div>Date: {e(i['issue_date'])}</div>{f"<div>Due: {e(i['due_date'])}</div>" if i['due_date'] else ''}
     {f"<div>Place of supply: {e(i['place_of_supply'])}</div>" if i['place_of_supply'] else ''}</div>
 </div>
@@ -1230,6 +1279,8 @@ def peppol_invoice(conn, inv_id, buyer_reference=None, delivery_date=None, zero_
     i, lines, co, cust = d["invoice"], d["lines"], d["company"], d["party"]
     if i["kind"] != "receivable" or i["issue_state"] != "issued":
         raise ValueError("only invoices issued here can be exported")
+    if i["doc_type"] == "credit_note":
+        raise ValueError("Peppol credit notes are not supported yet; send the PDF")
     if i["tax_split"]:
         raise ValueError("Peppol has one VAT per rate; this invoice splits its tax (for example CGST and SGST)")
     notes, cur = [], i["currency"]
@@ -1523,17 +1574,20 @@ def suggest_matches(conn, txn_id, limit=5):
     t = get_txn(conn, txn_id)
     if t["state"] in ("ignored", "matched"):
         return []
-    kind = "receivable" if t["amount_cents"] > 0 else "payable"
+    money_in = t["amount_cents"] > 0
     text = norm_name(f"{t['description'] or ''} {t['reference'] or ''}")
     who = norm_name(t["counterparty"])
     out = []
-    for inv in conn.execute("""SELECT * FROM invoice_view WHERE status = 'approved' AND balance_cents > 0
-                               AND kind = ? AND currency = ?""", (kind, t["currency"])):
+    kind = "receivable" if money_in else "payable"
+    for inv in conn.execute(  # money in: customer invoices and refunds of vendor credit notes; out: the reverse
+            """SELECT *, ABS(balance_cents) AS open_cents FROM invoice_view WHERE status = 'approved' AND currency = ?
+               AND ((kind = ? AND balance_cents > 0) OR (kind <> ? AND doc_type = 'credit_note' AND balance_cents < 0))""",
+            (t["currency"], kind, kind)):
         score, why, warn = 0, [], []
         number, party = norm_name(inv["number"]), norm_name(inv["party"])
         if len(number) >= 3 and number in text:
             score += 50; why.append("invoice number is in the payment text")
-        if inv["balance_cents"] == t["unmatched_cents"]:
+        if inv["open_cents"] == t["unmatched_cents"]:
             score += 30; why.append("amount equals the open balance")
         if who and party and min(len(who), len(party)) >= 4 and (who in party or party in who):
             score += 20; why.append("name matches")
@@ -1542,10 +1596,10 @@ def suggest_matches(conn, txn_id, limit=5):
                                       (inv["party_id"],)).fetchall())
             if t["counterparty_iban"] in ibans:
                 score += 20; why.append("their bank account")
-            if kind == "payable" and ibans.get(t["counterparty_iban"]) != "verified":
+            if not money_in and ibans.get(t["counterparty_iban"]) != "verified":
                 warn.append(f"money went to {t['counterparty_iban']}, which is not a verified account of this vendor")
         if score >= 30:
-            keep = ("id", "number", "party", "issue_date", "due_date", "currency", "total_cents", "balance_cents")
+            keep = ("id", "doc_type", "number", "party", "issue_date", "due_date", "currency", "total_cents", "balance_cents")
             out.append({"invoice": {k: inv[k] for k in keep}, "score": score, "reasons": why, "warnings": warn})
     return sorted(out, key=lambda m: -m["score"])[:limit]
 
@@ -1569,22 +1623,27 @@ def list_txns(conn, open_only=True):
 def match_txn(conn, txn_id, inv_id, amount=None, actor="claude"):
     """Record a statement line (or part of it) as payment of an invoice."""
     t, inv = get_txn(conn, txn_id), get_row(conn, inv_id)
-    kind = "receivable" if t["amount_cents"] > 0 else "payable"
+    refund = inv["doc_type"] == "credit_note"
     if t["state"] == "ignored":
         raise ValueError("this line is ignored; undo that first")
-    if inv["kind"] != kind:
-        raise ValueError(f"money {'in' if kind == 'receivable' else 'out'} can only pay a {kind}")
+    if (t["amount_cents"] > 0) != ((inv["kind"] == "receivable") != refund):
+        want = "receivable" if t["amount_cents"] > 0 else "payable"
+        raise ValueError(f"money {'in' if t['amount_cents'] > 0 else 'out'} can only pay a {want}"
+                         + (" or refund a credit note from a " + ("vendor" if want == "receivable" else "customer")))
+    open_cents = -inv["balance_cents"] if refund else inv["balance_cents"]
+    if refund and inv["original_id"]:  # applied to an invoice: refund only what was paid on top of it
+        open_cents = min(inv["total_cents"] - inv["paid_cents"], -get_row(conn, inv["original_id"])["balance_cents"])
     if inv["status"] != "approved":
         raise ValueError("only approved invoices can be matched")
     if inv["currency"] != t["currency"]:
         raise ValueError(f"currency: the line is in {t['currency']}, the invoice in {inv['currency']}")
-    cents = to_cents(amount, "amount") if amount not in (None, "") else min(t["unmatched_cents"], inv["balance_cents"])
+    cents = to_cents(amount, "amount") if amount not in (None, "") else min(t["unmatched_cents"], open_cents)
     if not cents or cents <= 0:
         raise ValueError("nothing left to match: the line or the invoice is already fully matched")
     if cents > t["unmatched_cents"]:
         raise ValueError(f"amount: only {t['unmatched_cents'] / 100:.2f} of this line is unmatched")
-    if cents > inv["balance_cents"]:
-        raise ValueError(f"amount: the invoice has only {inv['balance_cents'] / 100:.2f} open")
+    if cents > open_cents:
+        raise ValueError(f"amount: only {open_cents / 100:.2f} is open on it")
     add_payment(conn, inv_id, Decimal(cents) / 100, t["booked_on"], "bank",
                 t["reference"] or t["description"], actor, bank_txn_id=txn_id)
     return get_txn_detail(conn, txn_id)
@@ -1884,9 +1943,14 @@ def tax_report(conn, start, end):
             """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code, unit
                FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv["id"],))]
         buckets = doc_tax(inv, rows, known if (inv["party_country"] or home) == home else ())
-        docs.append({k: inv[k] for k in ("id", "kind", "number", "issue_date", "party", "party_tax_id", "party_country",
-                                         "place_of_supply", "currency", "total_cents", "side_check", "reverse_charge")}
-                     | {"rates": buckets})
+        sg = -1 if inv["doc_type"] == "credit_note" else 1  # a credit note reduces the period's tax
+        if sg < 0:
+            buckets = [b | {"taxable_cents": -b["taxable_cents"], "tax_cents": -b["tax_cents"],
+                            "parts": {n: -c for n, c in b["parts"].items()}} for b in buckets]
+        docs.append({k: inv[k] for k in ("id", "kind", "doc_type", "number", "original_number", "issue_date", "party",
+                                         "party_tax_id", "party_country", "place_of_supply", "currency", "side_check",
+                                         "reverse_charge")}
+                     | {"total_cents": sg * inv["total_cents"], "rates": buckets})
         for b in buckets:
             t = totals.setdefault((inv["kind"], inv["currency"], b["rate"]), {"taxable_cents": 0, "tax_cents": 0, "parts": {}})
             t["taxable_cents"] += b["taxable_cents"]; t["tax_cents"] += b["tax_cents"]
@@ -1897,11 +1961,11 @@ def tax_report(conn, start, end):
             for desc, qty, _, amount, rate, code, unit in rows:
                 key = (inv["currency"], code, unit, rate, bool(inv["party_tax_id"]))
                 it = items.setdefault(key, {"description": desc, "quantity": 0, "taxable_cents": 0, "parts": {}})
-                it["quantity"] += qty or 0
-                it["taxable_cents"] += amount
+                it["quantity"] += sg * (qty or 0)
+                it["taxable_cents"] += sg * amount
                 for name, part_rate in ([(p["name"], rate * p["share"] / 100) for p in split] if split and rate
                                         else [("tax", rate or 0)]):
-                    it["parts"][name] = it["parts"].get(name, 0) + int(
+                    it["parts"][name] = it["parts"].get(name, 0) + sg * int(
                         (Decimal(amount) * Decimal(str(part_rate)) / 100).quantize(Decimal(1), ROUND_HALF_UP))
     pending = conn.execute("""SELECT COUNT(*) FROM invoices WHERE status = 'needs_review'
                               AND issue_date BETWEEN ? AND ?""", (start, end)).fetchone()[0]
@@ -2068,7 +2132,8 @@ def match_filings(conn, data, start, end, source, actor="claude"):
     bills = conn.execute(
         """SELECT v.id, v.number, v.party, v.issue_date, v.subtotal_cents, v.tax_cents, v.total_cents, p.tax_id
            FROM invoice_view v JOIN parties p ON p.id = v.party_id
-           WHERE v.kind = 'payable' AND v.status = 'approved' AND v.tax_cents <> 0""").fetchall()
+           WHERE v.kind = 'payable' AND v.status = 'approved' AND v.tax_cents <> 0
+             AND v.doc_type <> 'credit_note'""").fetchall()  # shortcut: supplier credit notes (2B CDNR) not matched yet
     found, out = set(), {"matched": [], "differs": [], "not_filed": [], "not_in_books": []}
     with conn:
         for b in bills:
@@ -2119,6 +2184,10 @@ def get_invoice(conn, inv_id):
         "checks": q("SELECT * FROM invoice_checks WHERE invoice_id = ? ORDER BY result = 'pass', result = 'warn', id"),
         "payments": q("SELECT * FROM payments WHERE invoice_id = ? ORDER BY paid_on, id"),
         "history": q("SELECT * FROM audit_log WHERE invoice_id = ? ORDER BY id DESC"),
+        "original": (dict(conn.execute("SELECT id, number, issue_date, total_cents FROM invoices WHERE id = ?",
+                                       (row["original_id"],)).fetchone()) if row["original_id"] else None),
+        "notes_against": q("""SELECT id, doc_type, number, issue_date, total_cents, status FROM invoices
+                              WHERE original_id = ? ORDER BY issue_date, id"""),
     }
 
 

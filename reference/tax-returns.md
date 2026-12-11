@@ -12,6 +12,8 @@ tax portal yourself.
 period with the customer's or vendor's tax ID, country, place of supply, reverse charge, and taxable value and
 tax per rate and per part (`tax` when undivided; CGST, SGST, IGST in India), plus `totals` per kind, currency
 and rate, and `items`: sales per item code, unit and rate, split by whether the customer has a tax ID.
+Credit notes are in it with negative amounts and `doc_type: "credit_note"` and `original_number`, so totals and
+VAT boxes are net; returns that list credit notes separately can pick them out by `doc_type`.
 
 Read `notes` first and tell the user about them: invoices still waiting for review are left out, and a rate of
 `null` means a bill's lines gave none and its tax fits none (or several) of the country's saved rates. Fix it
