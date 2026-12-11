@@ -35,7 +35,7 @@
   .link { border: 0; background: none; padding: 0; font: inherit; color: var(--acc); cursor: pointer; text-decoration: underline; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--hover); }
   .pill.needs_review, .pill.overdue { background: var(--warn-bg); color: var(--warn); }
-  .pill.approved, .pill.paid, .pill.credited, .pill.applied, .pill.refunded { background: var(--acc-bg); color: var(--acc); }
+  .pill.accepted, .pill.approved, .pill.paid, .pill.credited, .pill.applied, .pill.refunded { background: var(--acc-bg); color: var(--acc); }
   .pill.rejected { text-decoration: line-through; }
   .flag { color: var(--warn); }
   .empty { padding: 32px; text-align: center; color: var(--mut); background: var(--card); border: 1px solid var(--line); }
@@ -78,6 +78,7 @@
     <button role="tab" data-tab="bank">Bank <span class="count" id="bank-count" hidden></span></button>
     <button role="tab" data-tab="reports">Reports</button>
     <button role="tab" data-tab="ledger">Ledger <span class="count" id="journal-count" hidden></span></button>
+    <button role="tab" data-tab="orders">Quotes &amp; POs</button>
     <button role="tab" data-tab="contacts">Contacts</button>
     <button role="tab" data-tab="activity">Activity</button>
     <button role="tab" data-tab="settings">Settings</button>
@@ -259,6 +260,18 @@ const tabs = {
         <label class="wide">Name<input name="name" required></label>
         <div class="actions wide"><button class="btn" type="submit">Save account</button></div></form>`;
   },
+  async orders() {
+    const rows = await api("/api/orders");
+    return `<div class="bar">Quotes you send and purchase orders you place. Claude drafts them; nothing is owed until an invoice or bill.</div>` +
+      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Number</th><th>Type</th><th>Party</th><th>Date</th>
+        <th>Valid until / deliver by</th><th class="num">Total</th><th>Status</th><th class="num">Invoices / bills</th></tr></thead><tbody>
+        ${rows.map(o => `<tr class="click${o.id === state.order ? " sel" : ""}" data-order="${o.id}">
+          <td><button class="link" data-order="${o.id}">${esc(o.number)}</button></td>
+          <td>${o.kind === "quote" ? "Quote" : "Purchase order"}</td><td>${esc(o.party)}</td><td>${esc(o.issue_date)}</td>
+          <td>${esc(o.valid_until)}</td><td class="num">${money(o.total_cents, o.currency)}</td>
+          <td><span class="pill ${o.status}">${esc(o.status)}</span></td><td class="num">${o.invoices}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">No quotes or purchase orders yet. Ask Claude to draft one.</div>`);
+  },
   async contacts() {
     const rows = await api("/api/contacts");
     return `<div class="bar">Customers and vendors. Claude adds them from invoices; you can add or correct them here.
@@ -342,7 +355,7 @@ async function openInvoice(id) {
 
 function renderDetail(d) {
   const i = d.invoice, aside = $("#detail");
-  state.contact = state.txn = null; showPanel();
+  state.contact = state.txn = state.order = null; showPanel();
   const field = (name, label, value, type = "text", cls = "") =>
     `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
   aside.innerHTML = `
@@ -649,7 +662,7 @@ async function openTxn(id) {
 
 async function renderTxn(d) {
   const t = d.transaction, aside = $("#detail"), kind = t.amount_cents > 0 ? "receivable" : "payable";
-  state.txn = t.id; state.id = state.contact = null; showPanel();
+  state.txn = t.id; state.id = state.contact = state.order = null; showPanel();
   const open = t.state === "ignored" || t.state === "matched" ? [] :
     (await api(`/api/invoices?status=approved&kind=${kind}&open=1`)).filter(i => i.currency === t.currency);
   aside.innerHTML = `
@@ -724,11 +737,57 @@ async function openAccount(code) {
 
 // ---------- contact panel ----------
 
+async function openOrder(id) {
+  try { renderOrder(await api(`/api/orders/${id}`)); render(); } catch (e) { toast(e.message, true); }
+}
+
+function renderOrder(d) {
+  const o = d.order, aside = $("#detail"), quote = o.kind === "quote";
+  state.order = o.id; state.id = state.contact = state.txn = null; showPanel();
+  const next = { open: ["accepted", "declined"], sent: ["accepted", "declined"], accepted: ["closed"],
+                 declined: ["open"], closed: ["open"] }[o.status];
+  aside.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+      <div><strong>${quote ? "Quote to" : "Purchase order to"} ${esc(o.party)}</strong><br>
+        <span class="bar" style="margin:0">#${esc(o.number)} · <span class="pill ${o.status}">${esc(o.status)}</span></span></div>
+      <button class="btn" id="close" aria-label="Close details">✕</button></div>
+    <p>${esc(o.issue_date)}${o.valid_until ? ` · ${quote ? "valid until" : "deliver by"} ${esc(o.valid_until)}` : ""}
+      ${o.sent_to ? `<br>Sent to ${esc(o.sent_to)} on ${esc(o.sent_at)} (UTC)` : ""}</p>
+    <div class="table-wrap"><table><thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Unit price</th>
+      <th class="num">Tax</th><th class="num">Amount</th></tr></thead><tbody>
+      ${d.lines.map(l => `<tr><td>${esc(l.description)}</td><td class="num">${l.quantity}</td>
+        <td class="num">${money(l.unit_price_cents, o.currency)}</td><td class="num">${l.tax_rate}%</td>
+        <td class="num">${money(l.amount_cents, o.currency)}</td></tr>`).join("")}</tbody></table></div>
+    <p>Subtotal ${money(o.subtotal_cents, o.currency)} · tax ${money(o.tax_cents, o.currency)} · <strong>total ${money(o.total_cents, o.currency)}</strong></p>
+    ${o.notes ? `<p>${esc(o.notes)}</p>` : ""}
+    <div class="actions">
+      <a class="btn" href="/orders/${o.id}/print" target="_blank" rel="noopener">Print / save as PDF</a>
+      ${quote && !["declined", "closed"].includes(o.status) ? `<button class="btn primary" id="to-invoice">Make draft invoice</button>` : ""}
+      ${next.map(s => `<button class="btn" data-order-status="${s}">Mark ${s === "open" ? "open again" : s}</button>`).join("")}
+    </div>
+    ${["open", "sent"].includes(o.status) ? `<form class="grid" id="order-sent" style="margin-top:8px">
+      <label class="wide">Sent to (save the PDF, attach it to the email, then record it here)
+        <input name="to" required placeholder="name@example.com"></label>
+      <div class="actions wide"><button class="btn" type="submit">Mark as sent</button></div></form>` : ""}
+    <h2>${quote ? "Invoices" : "Bills"} from this ${quote ? "quote" : "order"}</h2>
+    ${d.invoices.length ? d.invoices.map(i => `<button class="link" data-id="${i.id}">${esc(i.number)}</button>
+      ${money(i.total_cents, o.currency)} · ${esc(i.status.replace("_", " "))}${i.flags ? ` <span class="flag">⚠ ${esc(i.flags)}</span>` : ""}`).join("<br>")
+      : `<p class="bar">None yet.${quote ? "" : " Bills that give this PO number are matched against it."}</p>`}`;
+  $("#close").onclick = closePanel;
+  const status = (s, to) => write(`/api/orders/${o.id}/status`, { status: s, to }, `Marked ${s}`, renderOrder);
+  aside.querySelectorAll("[data-order-status]").forEach(b => b.onclick = () => status(b.dataset.orderStatus));
+  const sent = $("#order-sent");
+  if (sent) sent.onsubmit = e => { e.preventDefault(); status("sent", sent.to.value); };
+  const inv = $("#to-invoice");
+  if (inv) inv.onclick = () => write(`/api/orders/${o.id}/invoice`, {}, "Draft invoice created",
+                                     d => { state.order = null; openInvoice(d.invoice.id); });
+}
+
 function showPanel() { $("#detail").hidden = false; $("#main").classList.add("open"); }
-function closePanel() { state.id = state.contact = state.txn = null; $("#detail").hidden = true; $("#main").classList.remove("open"); render(); }
+function closePanel() { state.id = state.contact = state.txn = state.order = null; $("#detail").hidden = true; $("#main").classList.remove("open"); render(); }
 
 async function openContact(id) {
-  state.contact = id; state.id = state.txn = null;
+  state.contact = id; state.id = state.txn = state.order = null;
   try { renderContact(id ? await api(`/api/contacts/${id}`) : { contact: { role: "vendor" }, invoices: [] }); render(); }
   catch (e) { toast(e.message, true); }
 }
@@ -783,6 +842,8 @@ $("#view-wrap").addEventListener("click", e => {
   if (contact) return openContact(Number(contact.dataset.contact));
   const txn = e.target.closest("[data-txn]");
   if (txn) return openTxn(Number(txn.dataset.txn));
+  const order = e.target.closest("[data-order]");
+  if (order) return openOrder(Number(order.dataset.order));
   const row = e.target.closest("[data-id]");
   if (row) openInvoice(Number(row.dataset.id));
 });

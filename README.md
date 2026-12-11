@@ -75,6 +75,14 @@ tax split (India: CGST + SGST, or IGST), a code per line (HSN/SAC), the place of
 "Tax Invoice"; numbers can follow the financial year (`{fy}` gives `2026-27`). Claude can draft the email for you if it
 has an email connector, but never sends without your OK.
 
+## Quotes and purchase orders
+
+Ask Claude for a quote ("quote Blue Fern for a website redesign at €2,400"). Print it from the **Quotes & POs** tab,
+send it, and when the customer accepts, click **Make draft invoice**: the invoice gets the quote's lines, and a
+person issues it as usual. Purchase orders work the same way the other direction: when the vendor's bill arrives
+with your PO number, it is checked against the order, and a different price, an extra line or a bill above the
+order total shows as a warning in Review.
+
 ## Bank statements
 
 Give Claude a statement in any format (CSV, PDF, MT940, CAMT). It imports the lines into one of your accounts,
@@ -174,7 +182,7 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 ## What it does not do
 
-It tracks invoices, bills, payments and contacts, creates invoices to send, and matches bank statement lines to them. Peppol credit notes are not supported yet (credit notes are printed),
+It tracks invoices, bills, payments and contacts, creates quotes, purchase orders and invoices to send, and matches bank statement lines to them. Peppol credit notes are not supported yet (credit notes are printed),
 and e-invoices are sent or uploaded by you: there is no direct Peppol or tax portal connection. It keeps a double-entry ledger with profit and loss and a balance
 sheet and prepares tax return data, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
 handle several companies. Statement matching needs the same currency on both sides (no FX), and lines

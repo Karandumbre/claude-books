@@ -676,6 +676,17 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertGreaterEqual(len(json.loads(body)), 1)  # other tests in this class add invoices
 
+    def test_orders_api(self):
+        with contextlib.closing(books.connect(self.db)) as conn:
+            o = books.create_order(conn, {"type": "quote", "customer": {"name": "Order Co"},
+                                          "lines": [{"description": "x", "unit_price": "5"}]})["order"]
+        self.assertEqual(self.req("/api/orders")[0], 200)
+        self.assertEqual(self.req(f"/orders/{o['id']}/print")[0], 200)
+        code, body = self.req(f"/api/orders/{o['id']}/status", {"status": "sent", "to": "a@b.c", "actor": "Priya"})
+        self.assertEqual((code, json.loads(body)["order"]["status"]), (200, "sent"))
+        code, body = self.req(f"/api/orders/{o['id']}/invoice", {"actor": "Priya"})
+        self.assertEqual((code, json.loads(body)["invoice"]["order_id"]), (200, o["id"]))
+
     def test_approve_needs_a_real_name_and_json(self):
         path = f"/api/invoices/{self.inv['id']}/status"
         self.assertEqual(self.req(path, {"status": "approved", "actor": "claude"})[0], 400)
@@ -860,3 +871,66 @@ class CreditNoteTest(unittest.TestCase):
         cash = {(m["kind"]): m["paid_cents"] for m in books.summary(self.conn)["monthly_cash"]}
         self.assertEqual(cash["payable"], -11800)
         self.assertEqual(sum(r["amount_cents"] for r in books.ledger_entries(self.conn)), 0)
+
+
+class OrderTest(unittest.TestCase):
+    tearDown = BooksTest.tearDown
+    customer = BooksTest.customer
+
+    def setUp(self):
+        BooksTest.setUp(self)
+        self.year = datetime.date.today().year
+
+    def test_quote_becomes_a_draft_invoice(self):
+        q = books.create_order(self.conn, {"type": "quote", "customer": {"id": self.customer()["id"]},
+                                           "valid_until": "2027-01-31", "lines": [
+            {"description": "Consulting", "quantity": "10", "unit_price": "95", "tax_rate": "21"}]})["order"]
+        self.assertEqual((q["number"], q["total_cents"], q["status"]), (f"Q-{self.year}-0001", 114950, "open"))
+        self.assertEqual(books.summary(self.conn)["aging"], [])  # a quote is owed by nobody
+        with self.assertRaisesRegex(ValueError, "to: who"):
+            books.set_order_status(self.conn, q["id"], "sent", "Priya")
+        books.set_order_status(self.conn, q["id"], "sent", "Priya", "fjord@example.com")
+        d = books.invoice_from_quote(self.conn, q["id"])
+        inv = d["invoice"]
+        self.assertEqual((inv["issue_state"], inv["total_cents"], inv["order_id"], inv["party_id"]),
+                         ("draft", 114950, q["id"], q["party_id"]))
+        self.assertIn(q["number"], inv["notes"])
+        o = books.get_order(self.conn, q["id"])
+        self.assertEqual((o["order"]["status"], o["invoices"][0]["id"]), ("accepted", inv["id"]))
+        self.assertIn("<h1>Quote</h1>", books.render_order(self.conn, q["id"]))
+        books.set_order_status(self.conn, q["id"], "declined", "Priya")
+        with self.assertRaisesRegex(ValueError, "declined"):
+            books.invoice_from_quote(self.conn, q["id"])
+
+    def test_bill_is_matched_against_its_purchase_order(self):
+        po = books.create_order(self.conn, {"type": "purchase_order", "vendor": {"name": SAMPLE["seller"]["name"]},
+                                            "currency": SAMPLE["currency"], "lines": [
+            {"description": l["description"], "quantity": l.get("quantity"), "unit_price": l.get("unit_price"),
+             "tax_rate": "18"} for l in SAMPLE["lines"]]})["order"]
+        self.assertTrue(po["number"].startswith(f"PO-{self.year}-"))
+        self.assertIn("put our order number", books.render_order(self.conn, po["id"]))
+        same = books.ingest(self.conn, {**SAMPLE, "po_number": po["number"].lower()})
+        self.assertEqual((same["order_id"], same["flags"]), (po["id"], ""))
+        dear = dict(SAMPLE["lines"][0], unit_price=str(float(SAMPLE["lines"][0]["unit_price"]) + 1), amount=None)
+        extra = {"description": "Rush delivery", "amount": "50"}
+        off = books.ingest(self.conn, {**SAMPLE, "number": "2", "po_number": po["number"],
+                                       "lines": [dear, extra], "subtotal": None})
+        self.assertIn("unit price", off["flags"]); self.assertIn("not on the PO: Rush delivery", off["flags"])
+        self.assertIn("billed", off["flags"])  # two bills now exceed the order
+        books.set_checks(self.conn, off["id"], {"checks": [{"rule": "rate", "result": "pass"}]}, "claude")
+        self.assertIn("not on the PO", books.get_row(self.conn, off["id"])["flags"])  # tax checks keep the PO check
+        lost = books.ingest(self.conn, {**SAMPLE, "number": "3", "po_number": "PO-9999"})
+        self.assertIn("PO-9999 is not one of your purchase orders", lost["flags"])
+        books.update_invoice(self.conn, lost["id"], {"po_number": po["number"]}, "Priya")
+        self.assertEqual(books.get_row(self.conn, lost["id"])["order_id"], po["id"])
+        with self.assertRaisesRegex(ValueError, "matched against the vendor's bill"):
+            books.invoice_from_quote(self.conn, po["id"])
+
+    def test_cli(self):
+        f = Path(self.tmp.name) / "q.json"
+        f.write_text(json.dumps({"type": "quote", "customer": {"name": "Blue Fern"},
+                                 "lines": [{"description": "x", "unit_price": "1"}]}))
+        self.assertEqual(cli(["--db", str(self.db), "order", str(f)]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "orders"]), 0)
+        self.assertEqual(cli(["--db", str(self.db), "quoteinvoice", "1"]), 0)
+        self.assertEqual(len(books.list_orders(self.conn)), 1)

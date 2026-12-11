@@ -287,6 +287,24 @@ returns to the user. The user sends the file through their Peppol access point (
 Some countries add rules on top of Peppol (the Netherlands needs a KvK number as `registration_no`): check the
 current rules before the first export for a country.
 
+## Quotes and purchase orders
+
+Neither is owed money, so they stay out of the ledger, aging and tax reports, and are numbered when created
+(`Q-{year}-0001`, `PO-{year}-0001`).
+
+- **Quote:** `books.py order quote.json` with `{"type": "quote", "customer": {"id": 7}, "valid_until": "2027-01-31",
+  "lines": [...], "notes": ...}` (lines, `tax_split` and `place_of_supply` as on a draft invoice). Print it with
+  `books.py orderrender ID` and send it like an invoice (draft the email; the user sends), then
+  `books.py orderstatus ID sent --to ...`. When the customer accepts, `books.py orderstatus ID accepted`: an accepted
+  quote is the sales order. `books.py quoteinvoice ID` turns it into a draft invoice with the same lines (a person
+  issues it); you can do that more than once for part deliveries, then `orderstatus ID closed`.
+- **Purchase order:** the same with `"type": "purchase_order"` and `"vendor"`; `valid_until` is the delivery date.
+  When the vendor's bill arrives, ingest it with `"po_number"` as printed. It is matched against the order: prices,
+  quantities (lines matched by item code, else description), lines that were not ordered, and the total billed
+  against the order so far. A difference is a `purchase order` warning for the bookkeeper; never change the bill to
+  fit the order. Link a bill later with `books.py update ID po_number=PO-2026-0003`.
+- `books.py orders` lists open ones (`--all` for every one); `books.py ordershow ID` shows lines and invoices.
+
 ## Bank statements and matching payments
 
 When the user gives you a bank statement (CSV export, PDF, MT940 or CAMT file, or a screenshot):

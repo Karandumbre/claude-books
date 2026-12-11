@@ -71,7 +71,42 @@ CREATE TABLE IF NOT EXISTS invoices (
   -- Amounts on both are stored positive, like an invoice; the views and reports apply the sign.
   doc_type       TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note')),
   original_id    INTEGER REFERENCES invoices(id),  -- the invoice a note corrects; NULL for a credit not tied to one
+  order_id       INTEGER REFERENCES orders(id),    -- the quote an invoice came from, or the purchase order a bill is for
   UNIQUE (kind, party_id, number)
+);
+
+-- Quotes we send and purchase orders we place. Nothing is owed until there is an invoice or bill, so they are
+-- not in the ledger, aging or tax reports. An accepted quote is the sales order.
+CREATE TABLE IF NOT EXISTS orders (
+  id             INTEGER PRIMARY KEY,
+  kind           TEXT NOT NULL CHECK (kind IN ('quote', 'purchase_order')),
+  party_id       INTEGER NOT NULL REFERENCES parties(id),
+  number         TEXT NOT NULL,
+  issue_date     TEXT NOT NULL,
+  valid_until    TEXT,   -- quote: when the offer ends; purchase order: delivery wanted by
+  currency       TEXT NOT NULL,
+  subtotal_cents INTEGER NOT NULL,
+  tax_cents      INTEGER NOT NULL,
+  total_cents    INTEGER NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'sent', 'accepted', 'declined', 'closed')),
+  place_of_supply TEXT,
+  tax_split      TEXT,
+  notes          TEXT,
+  sent_to        TEXT,
+  sent_at        TEXT,
+  created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (kind, number)
+);
+CREATE TABLE IF NOT EXISTS order_lines (
+  id               INTEGER PRIMARY KEY,
+  order_id         INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  description      TEXT NOT NULL,
+  quantity         REAL,
+  unit_price_cents INTEGER,
+  amount_cents     INTEGER NOT NULL,
+  tax_rate         REAL,
+  item_code        TEXT,
+  unit             TEXT
 );
 
 -- Bank accounts of our company (party_id NULL) and of contacts.
@@ -241,7 +276,7 @@ SELECT
   i.id, i.kind, p.name AS party, i.number, i.issue_date, i.due_date, i.currency,
   i.subtotal_cents, i.tax_cents, i.total_cents,
   i.paid AS paid_cents, i.credited AS credited_cents, i.balance AS balance_cents,
-  i.doc_type, i.original_id, o.number AS original_number,
+  i.doc_type, i.original_id, o.number AS original_number, i.order_id,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
   i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code, i.reverse_charge, i.e_invoice,

@@ -81,6 +81,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bank-accounts":  # ?party=ID for a contact, none for our company
                 party = q.get("party")
                 return self.send(200, books.list_bank_accounts(conn, int(party) if party and party.isdigit() else None))
+            if path == "/api/orders":
+                return self.send(200, books.list_orders(conn))
+            if m := re.fullmatch(r"/api/orders/(\d+)", path):
+                return self.send(200, books.get_order(conn, int(m[1])))
+            if m := re.fullmatch(r"/orders/(\d+)/print", path):
+                return self.send(200, books.render_order(conn, int(m[1])).encode(), "text/html; charset=utf-8")
             if path == "/api/transactions":
                 return self.send(200, books.list_txns(conn, q.get("all") != "1"))
             if m := re.fullmatch(r"/api/transactions/(\d+)", path):
@@ -162,6 +168,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.issue_invoice(conn, int(m[1]), actor))
             if m := re.fullmatch(r"/api/invoices/(\d+)/sent", path):
                 return self.send(200, books.mark_sent(conn, int(m[1]), body.get("to"), actor))
+            if m := re.fullmatch(r"/api/orders/(\d+)/status", path):
+                return self.send(200, books.set_order_status(conn, int(m[1]), body.get("status"), actor, body.get("to")))
+            if m := re.fullmatch(r"/api/orders/(\d+)/invoice", path):
+                return self.send(200, books.invoice_from_quote(conn, int(m[1]), actor))
             if path == "/api/contacts":
                 return self.send(200, books.save_contact(conn, None, body.get("fields") or {}, actor))
             if m := re.fullmatch(r"/api/contacts/(\d+)", path):

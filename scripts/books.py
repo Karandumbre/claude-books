@@ -53,9 +53,14 @@ SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
-            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account", "reverse_charge")
+            "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account", "reverse_charge",
+            "po_number")
 ROLES = ("customer", "vendor", "both")
 DOC_TYPES = ("invoice", "credit_note", "debit_note")
+ORDER_KINDS = {"quote": {"role": "customer", "side": "receivable", "prefix": "Q-{year}-", "title": "Quote"},
+               "purchase_order": {"role": "vendor", "side": "payable", "prefix": "PO-{year}-", "title": "Purchase order"}}
+ORDER_STATUSES = ("open", "sent", "accepted", "declined", "closed")
+PO_RULE = "purchase order"  # the check a bill gets from matching its purchase order; tax checks leave it alone
 DOC_TITLES = {"invoice": "Invoice", "credit_note": "Credit note", "debit_note": "Debit note"}
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
                   "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no",
@@ -84,7 +89,7 @@ NEW_COLUMNS = {
                  ("account_code", "TEXT"),
                  ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT"),
                  ("doc_type", "TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note'))"),
-                 ("original_id", "INTEGER REFERENCES invoices(id)")],
+                 ("original_id", "INTEGER REFERENCES invoices(id)"), ("order_id", "INTEGER REFERENCES orders(id)")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT"),
                 ("credit_note_prefix", "TEXT NOT NULL DEFAULT 'CN-{year}-'"), ("next_credit_note_no", "INTEGER NOT NULL DEFAULT 1"),
@@ -335,6 +340,9 @@ def ingest(conn, data, actor="claude"):
     if doc_type not in DOC_TYPES:
         errors.append(f"doc_type: one of {', '.join(DOC_TYPES)}")
     original_number = str(data.get("original_number") or "").strip() or None
+    po_number = str(data.get("po_number") or "").strip() or None
+    if po_number and kind == "receivable":
+        errors.append("po_number: only on bills (to match them against your purchase order)")
     if original_number and doc_type == "invoice":
         errors.append("original_number: only on a credit note or debit note")
     paid = data.get("paid")
@@ -417,6 +425,8 @@ def ingest(conn, data, actor="claude"):
             log(conn, actor, inv_id, "payment added", {"payment_id": pay_id, "amount_cents": total,
                                                        "paid_on": paid["date"], "method": paid["method"]})
         write_checks(conn, inv_id, tax_checks, scenario)
+        if po_number:
+            link_po(conn, inv_id, po_number)
         if bank:  # the seller's account: the vendor's on a bill, ours on an invoice we sent
             owner = pid if kind == "payable" else None
             acct = find_account(conn, owner, bank, include_retired=True)
@@ -462,6 +472,10 @@ def update_invoice(conn, inv_id, fields, actor):
             new, old, col = posting_account(conn, value), before["account_code"], "account_code"
         elif key == "reverse_charge":
             new, old, col = to_flag(value, key), before["reverse_charge"], "reverse_charge"
+        elif key == "po_number":
+            if before["kind"] != "payable":
+                raise ValueError("po_number: only on bills")
+            new, old, col = str(value or "").strip() or None, None, "po_number"
         elif key == "tax_split":  # on a recorded invoice it only divides the tax it shows
             split = clean_split(value)
             new, old, col = json.dumps(split) if split else None, before["tax_split"], "tax_split"
@@ -472,9 +486,15 @@ def update_invoice(conn, inv_id, fields, actor):
         if new != old:
             diff[key] = [old, new]
             cols[col] = new
-    if not cols:
+    po = cols.pop("po_number", None) if "po_number" in cols else False
+    if not cols and po is False:
         return before
     with conn:
+        if po is not False:
+            link_po(conn, inv_id, po)
+        if not cols:
+            log(conn, actor, inv_id, "edited", diff)
+            return get_row(conn, inv_id)
         if "party_id" in cols:
             cols["party_id"] = upsert_party(conn, {"name": cols["party_id"]}, cols.get("kind", before["kind"]))
         sets = ", ".join(f"{c} = ?" for c in cols)
@@ -486,6 +506,8 @@ def update_invoice(conn, inv_id, fields, actor):
                        FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv_id,))])
         except sqlite3.IntegrityError:
             raise ValueError("another invoice already has this kind, party and number")
+        if before["kind"] == "payable" and conn.execute("SELECT order_id FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0]:
+            po_check(conn, inv_id)
         log(conn, actor, inv_id, "edited", diff)
     return get_row(conn, inv_id)
 
@@ -842,7 +864,7 @@ def clean_checks(checks):
 
 
 def write_checks(conn, inv_id, rows, scenario):
-    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ?", (inv_id,))
+    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule <> ?", (inv_id, PO_RULE))
     conn.executemany("INSERT INTO invoice_checks(invoice_id, rule, result, detail, country) VALUES (?,?,?,?,?)",
                      [(inv_id, *r) for r in rows])
     if scenario is not None:
@@ -1099,6 +1121,19 @@ def mark_sent(conn, inv_id, to, actor):
     return get_invoice(conn, inv_id)
 
 
+DOC_CSS = """  body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1c1c1a; max-width: 760px; margin: 32px auto; padding: 0 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; } .mut { color: #6a6964; }
+  .top { display: flex; justify-content: space-between; gap: 24px; margin-bottom: 28px; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #dddbd4; text-align: left; vertical-align: top; }
+  th { font-size: 11px; color: #6a6964; } .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .totals { width: 50%; margin-left: auto; } .totals tr:last-child td { font-weight: 700; border-bottom: 2px solid #1c1c1a; }
+  .einv { display: flex; gap: 16px; align-items: center; margin-bottom: 20px; font-size: 12px; } .einv code { word-break: break-all; }
+  .banner { border: 2px solid #9a3f16; color: #9a3f16; padding: 8px; text-align: center; font-weight: 700; margin-bottom: 20px; }
+  @media print { body { margin: 0 auto; } }
+"""
+
+
 def render_invoice(conn, inv_id):
     """A self-contained printable HTML page of an invoice we send. Print or convert it to PDF."""
     d = get_invoice(conn, inv_id)
@@ -1147,17 +1182,7 @@ def render_invoice(conn, inv_id):
                 f"<br>Reference: {e(i['number'])}</p>") if acct else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{e(i['number'])}</title>
 <style>
-  body {{ font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1c1c1a; max-width: 760px; margin: 32px auto; padding: 0 24px; }}
-  h1 {{ font-size: 22px; margin: 0 0 4px; }} .mut {{ color: #6a6964; }}
-  .top {{ display: flex; justify-content: space-between; gap: 24px; margin-bottom: 28px; }}
-  table {{ width: 100%; border-collapse: collapse; margin: 16px 0; }}
-  th, td {{ padding: 6px 8px; border-bottom: 1px solid #dddbd4; text-align: left; vertical-align: top; }}
-  th {{ font-size: 11px; color: #6a6964; }} .n {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }}
-  .totals {{ width: 50%; margin-left: auto; }} .totals tr:last-child td {{ font-weight: 700; border-bottom: 2px solid #1c1c1a; }}
-  .einv {{ display: flex; gap: 16px; align-items: center; margin-bottom: 20px; font-size: 12px; }} .einv code {{ word-break: break-all; }}
-  .banner {{ border: 2px solid #9a3f16; color: #9a3f16; padding: 8px; text-align: center; font-weight: 700; margin-bottom: 20px; }}
-  @media print {{ body {{ margin: 0 auto; }} }}
-</style></head><body>
+{DOC_CSS}</style></head><body>
 {f'<div class="banner">{e(banner)}</div>' if banner else ''}
 {ei_html}
 <div class="top">
@@ -2166,6 +2191,213 @@ def match_filings(conn, data, start, end, source, actor="claude"):
     return {"source": source, "from": start, "to": end, **out}
 
 
+# ---------- quotes and purchase orders ----------
+
+def create_order(conn, data, actor="claude"):
+    """A quote to a customer or a purchase order to a vendor. Numbered when created: neither is a tax document."""
+    actor = to_actor(actor)
+    if not get_company(conn):
+        raise ValueError("set up the company profile first (books.py company legal_name=...)")
+    if not isinstance(data, dict) or data.get("type") not in ORDER_KINDS:
+        raise ValueError('type: "quote" or "purchase_order"')
+    k = ORDER_KINDS[data["type"]]
+    errors = []
+
+    def check(fn):
+        try:
+            return fn()
+        except (ValueError, LookupError) as e:
+            errors.append(str(e).strip("'\""))
+
+    who = data.get(k["role"])
+    if not isinstance(who, dict) or not (who.get("id") or str(who.get("name") or "").strip()):
+        errors.append(f'{k["role"]}: {{"id": contact id}} or {{"name": ..., "tax_id": ..., "address": ..., "country": ...}}')
+        who = {}
+    contact = check(lambda: get_contact(conn, int(who["id"]))["contact"]) if who.get("id") else None
+    rows = check(lambda: price_lines(data.get("lines"))) or []
+    issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date")) or datetime.date.today().isoformat()
+    valid_until = check(lambda: to_date(data.get("valid_until"), "valid_until"))
+    currency = check(lambda: to_currency(data.get("currency") or (contact or {}).get("currency")
+                                         or get_company(conn)["base_currency"]))
+    split = check(lambda: clean_split(data.get("tax_split")))
+    if errors:
+        raise ValueError(f"{k['title'].lower()} not saved:\n  " + "\n  ".join(errors))
+    subtotal = sum(r[3] for r in rows)
+    tax = sum(g[1] for g in tax_by_rate(rows, split).values())
+    with conn:
+        pid = upsert_party(conn, {"name": contact["name"]} if contact else who, k["side"])
+        prefix = invoice_prefix(k["prefix"], datetime.date.fromisoformat(issue_date))
+        n = conn.execute("SELECT COUNT(*) FROM orders WHERE kind = ? AND number LIKE ? || '%'",
+                         (data["type"], prefix)).fetchone()[0] + 1
+        number = prefix + str(n).zfill(4)  # shortcut: fixed Q-/PO- prefixes; add company settings when someone asks
+        order_id = conn.execute(
+            """INSERT INTO orders(kind, party_id, number, issue_date, valid_until, currency, subtotal_cents, tax_cents,
+                 total_cents, place_of_supply, tax_split, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (data["type"], pid, number, issue_date, valid_until, currency, subtotal, tax, subtotal + tax,
+             str(data.get("place_of_supply") or "").strip() or None, json.dumps(split) if split else None,
+             str(data.get("notes") or "").strip() or None)).lastrowid
+        conn.executemany("""INSERT INTO order_lines(order_id, description, quantity, unit_price_cents, amount_cents,
+                              tax_rate, item_code, unit) VALUES (?,?,?,?,?,?,?,?)""", [(order_id, *r) for r in rows])
+        log(conn, actor, None, f"{k['title'].lower()} created", {"order_id": order_id, "number": number,
+                                                                 "total_cents": subtotal + tax})
+    return get_order(conn, order_id)
+
+
+def get_order(conn, order_id):
+    o = conn.execute("""SELECT o.*, p.name AS party FROM orders o JOIN parties p ON p.id = o.party_id
+                        WHERE o.id = ?""", (order_id,)).fetchone()
+    if not o:
+        raise LookupError(f"no quote or purchase order {order_id}")
+    q = lambda sql: [dict(r) for r in conn.execute(sql, (order_id,))]
+    return {"order": dict(o), "lines": q("SELECT * FROM order_lines WHERE order_id = ? ORDER BY id"),
+            "invoices": q("""SELECT id, kind, doc_type, number, issue_date, total_cents, status, flags FROM invoice_view
+                             WHERE order_id = ? ORDER BY issue_date, id""")}
+
+
+def list_orders(conn, open_only=False):
+    sql = """SELECT o.*, p.name AS party, (SELECT COUNT(*) FROM invoices i WHERE i.order_id = o.id) AS invoices
+             FROM orders o JOIN parties p ON p.id = o.party_id"""
+    if open_only:
+        sql += " WHERE o.status IN ('open', 'sent', 'accepted')"
+    return [dict(r) for r in conn.execute(sql + " ORDER BY o.issue_date DESC, o.id DESC")]
+
+
+def set_order_status(conn, order_id, status, actor, to=None):
+    """open -> sent (with who it went to) -> accepted or declined -> closed when done."""
+    actor = to_actor(actor)
+    if status not in ORDER_STATUSES:
+        raise ValueError(f"status: one of {', '.join(ORDER_STATUSES)}")
+    o = get_order(conn, order_id)["order"]
+    to = str(to or "").strip() or None
+    if status == "sent" and not to:
+        raise ValueError("to: who it was sent to")
+    with conn:
+        conn.execute("""UPDATE orders SET status = ?, sent_to = COALESCE(?, sent_to),
+                          sent_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE sent_at END WHERE id = ?""",
+                     (status, to, status == "sent", order_id))
+        log(conn, actor, None, f"{ORDER_KINDS[o['kind']]['title'].lower()} {status}",
+            {"order_id": order_id, "number": o["number"], "from": o["status"], **({"to": to} if to else {})})
+    return get_order(conn, order_id)
+
+
+def invoice_from_quote(conn, order_id, actor="claude"):
+    """A draft invoice with the quote's customer, lines and tax. A person still issues it."""
+    d = get_order(conn, order_id)
+    o = d["order"]
+    if o["kind"] != "quote":
+        raise ValueError("only a quote becomes an invoice; a purchase order is matched against the vendor's bill")
+    if o["status"] in ("declined", "closed"):
+        raise ValueError(f"the quote is {o['status']}")
+    draft = create_draft(conn, {
+        "customer": {"id": o["party_id"]}, "currency": o["currency"], "place_of_supply": o["place_of_supply"],
+        "tax_split": json.loads(o["tax_split"]) if o["tax_split"] else None,
+        "notes": f"As quoted in {o['number']}." + (f"\n{o['notes']}" if o["notes"] else ""),
+        "lines": [{"description": l["description"], "quantity": l["quantity"],
+                   "unit_price": Decimal(l["unit_price_cents"]) / 100, "tax_rate": l["tax_rate"], "code": l["item_code"],
+                   "unit": l["unit"]} for l in d["lines"]]}, actor)
+    with conn:
+        conn.execute("UPDATE invoices SET order_id = ? WHERE id = ?", (order_id, draft["id"]))
+        if o["status"] in ("open", "sent"):  # invoicing it means the customer accepted
+            conn.execute("UPDATE orders SET status = 'accepted' WHERE id = ?", (order_id,))
+        log(conn, to_actor(actor), draft["id"], "drafted from quote", {"order_id": order_id, "number": o["number"]})
+    return get_invoice(conn, draft["id"])
+
+
+def link_po(conn, inv_id, po_number):
+    """Tie a bill to our purchase order by its number (preferring one to the same vendor), then match it.
+    Call inside a transaction."""
+    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule = ?", (inv_id, PO_RULE))
+    if not po_number:
+        conn.execute("UPDATE invoices SET order_id = NULL WHERE id = ?", (inv_id,))
+        return
+    party = conn.execute("SELECT party_id FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0]
+    found = sorted((r for r in conn.execute("SELECT id, number, party_id FROM orders WHERE kind = 'purchase_order'")
+                    if invoice_key(r["number"]) == invoice_key(po_number)), key=lambda r: r["party_id"] != party)
+    conn.execute("UPDATE invoices SET order_id = ? WHERE id = ?", (found[0]["id"] if found else None, inv_id))
+    if found:
+        po_check(conn, inv_id)
+    else:
+        conn.execute("INSERT INTO invoice_checks(invoice_id, rule, result, detail) VALUES (?,?,'warn',?)",
+                     (inv_id, PO_RULE, f"{po_number} is not one of your purchase orders"))
+
+
+def po_check(conn, inv_id):
+    """Two-way match: does the bill agree with its purchase order? Prices and quantities per line (matched by item
+    code, else description), lines not ordered, and the total billed against the order so far."""
+    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule = ?", (inv_id, PO_RULE))
+    bill = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
+    d = get_order(conn, bill["order_id"])
+    po, issues = d["order"], []
+    money = lambda c: f"{Decimal(c) / 100:.2f}"
+    if bill["party_id"] != po["party_id"]:
+        issues.append(f"the PO is to {po['party']}")
+    if bill["currency"] != po["currency"]:
+        issues.append(f"currency {bill['currency']}, the PO is in {po['currency']}")
+    if po["status"] in ("declined", "closed"):
+        issues.append(f"the PO is {po['status']}")
+    key = lambda code, desc: ("code", code.strip().upper()) if code else ("desc", norm_name(desc))
+    ordered = {key(l["item_code"], l["description"]): l for l in d["lines"]}
+    for l in conn.execute("SELECT * FROM line_items WHERE invoice_id = ? ORDER BY id", (inv_id,)):
+        o = ordered.get(key(l["item_code"], l["description"]))
+        if not o:
+            issues.append(f"not on the PO: {l['description']}")
+            continue
+        if l["unit_price_cents"] is not None and abs(l["unit_price_cents"] - o["unit_price_cents"]) > 0:
+            issues.append(f"{l['description']}: unit price {money(l['unit_price_cents'])}, PO {money(o['unit_price_cents'])}")
+        if l["quantity"] is not None and o["quantity"] is not None and l["quantity"] > o["quantity"]:
+            issues.append(f"{l['description']}: quantity {l['quantity']:g}, PO ordered {o['quantity']:g}")
+    billed = conn.execute("""SELECT COALESCE(SUM(CASE doc_type WHEN 'credit_note' THEN -total_cents ELSE total_cents END), 0)
+                             FROM invoices WHERE order_id = ? AND kind = 'payable' AND status <> 'rejected'""",
+                          (po["id"],)).fetchone()[0]
+    if billed > po["total_cents"]:
+        issues.append(f"billed {money(billed)} against this PO so far, more than its {money(po['total_cents'])}")
+    conn.execute("INSERT INTO invoice_checks(invoice_id, rule, result, detail) VALUES (?,?,?,?)",
+                 (inv_id, PO_RULE, "warn" if issues else "pass",
+                  f"{po['number']}: " + ("; ".join(issues) if issues else "agrees with the order")))
+
+
+def render_order(conn, order_id):
+    """A printable HTML page of a quote or purchase order."""
+    d = get_order(conn, order_id)
+    o, co = d["order"], get_company(conn) or {}
+    party = get_contact(conn, o["party_id"])["contact"]
+    e = lambda v: html.escape(str(v or ""))
+    br = lambda v: e(v).replace("\n", "<br>")
+    money = lambda c: f"{o['currency']} {c / 100:,.2f}"
+    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"]) for l in d["lines"]]
+    split = json.loads(o["tax_split"]) if o["tax_split"] else None
+    title = ORDER_KINDS[o["kind"]]["title"]
+    tax_html = "".join(
+        "".join(f"<tr><td>{e(n)} {r:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>" for n, r, t in g[2])
+        if g[2] else f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
+        for rate, g in sorted(tax_by_rate(rows, split).items()))
+    lines_html = "".join(
+        f"<tr><td>{e(r[0])}</td><td class=n>{r[1]:g}</td><td class=n>{money(r[2])}</td>"
+        f"<td class=n>{r[4]:g}%</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
+    until = ("Valid until" if o["kind"] == "quote" else "Deliver by")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{e(o['number'])}</title>
+<style>
+{DOC_CSS}</style></head><body>
+{'<div class="banner">DECLINED</div>' if o['status'] == 'declined' else ''}
+<div class="top">
+  <div><h1>{e(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
+    {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
+    {f"<div>{e(co['email'])}</div>" if co.get('email') else ''}</div>
+  <div style="text-align:right"><h1>{e(title)}</h1><div><strong>{e(o['number'])}</strong></div>
+    <div>Date: {e(o['issue_date'])}</div>{f"<div>{until}: {e(o['valid_until'])}</div>" if o['valid_until'] else ''}
+    {f"<div>Place of supply: {e(o['place_of_supply'])}</div>" if o['place_of_supply'] else ''}</div>
+</div>
+<div><span class="mut">{'To' if o['kind'] == 'quote' else 'Supplier'}</span><br><strong>{e(party['name'])}</strong><br>{br(party['address'])}
+  {f"<br>VAT / tax ID: {e(party['tax_id'])}" if party['tax_id'] else ''}</div>
+<table><thead><tr><th>Description</th><th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
+<tbody>{lines_html}</tbody></table>
+<table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(o['subtotal_cents'])}</td></tr>{tax_html}
+<tr><td>Total</td><td class=n>{money(o['total_cents'])}</td></tr></tbody></table>
+{f"<p>{br(o['notes'])}</p>" if o['notes'] else ''}
+{f"<p>Please put our order number <strong>{e(o['number'])}</strong> on your invoice.</p>" if o['kind'] == 'purchase_order' else ''}
+</body></html>"""
+
+
 # ---------- reads ----------
 
 def get_row(conn, inv_id):
@@ -2268,6 +2500,13 @@ def main(argv=None):
     p = sub.add_parser("ublimport"); p.add_argument("file", help="UBL invoice XML from a vendor")
     p = sub.add_parser("einvoice"); p.add_argument("id", type=int); p.add_argument("changes", nargs="+", help="field=value")
     p = sub.add_parser("sent"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
+    p = sub.add_parser("order", help="create a quote or purchase order"); p.add_argument("file", help="JSON, or -")
+    p = sub.add_parser("orders"); p.add_argument("--all", action="store_true", help="include declined and closed")
+    p = sub.add_parser("ordershow"); p.add_argument("id", type=int)
+    p = sub.add_parser("orderstatus"); p.add_argument("id", type=int); p.add_argument("status", choices=ORDER_STATUSES)
+    p.add_argument("--to", help="who it was sent to (with status sent)")
+    p = sub.add_parser("orderrender"); p.add_argument("id", type=int)
+    p = sub.add_parser("quoteinvoice", help="draft an invoice from a quote"); p.add_argument("id", type=int)
     p = sub.add_parser("statement"); p.add_argument("account", type=int, help="id of your bank account")
     p.add_argument("file", help="JSON, or -")
     p = sub.add_parser("txns"); p.add_argument("--all", action="store_true", help="include matched and ignored lines")
@@ -2353,6 +2592,21 @@ def main(argv=None):
                 out = create_draft(conn, json.loads(read_input(a.file)), a.actor)
             elif a.cmd == "draftlines":
                 out = set_draft_lines(conn, a.id, json.loads(read_input(a.file)), a.actor)
+            elif a.cmd == "order":
+                out = create_order(conn, json.loads(read_input(a.file)), a.actor)
+            elif a.cmd == "orders":
+                out = list_orders(conn, open_only=not a.all)
+            elif a.cmd == "ordershow":
+                out = get_order(conn, a.id)
+            elif a.cmd == "orderstatus":
+                out = set_order_status(conn, a.id, a.status, a.actor, a.to)
+            elif a.cmd == "orderrender":
+                number = get_order(conn, a.id)["order"]["number"]
+                path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
+                path.write_text(render_order(conn, a.id))
+                out = {"file": str(path)}
+            elif a.cmd == "quoteinvoice":
+                out = invoice_from_quote(conn, a.id, a.actor)
             elif a.cmd == "render":
                 number = get_row(conn, a.id)["number"]
                 path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
