@@ -63,6 +63,7 @@ import qr
 
 SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
+DB_VERSION = 1  # PRAGMA user_version; 1: see add_third_decimal
 MAX_CENTS = 10 ** 15  # ten trillion; beyond this is a misread number, and sums must fit SQLite's integers
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
@@ -122,6 +123,11 @@ NEW_COLUMNS = {
 }
 
 
+# Amounts are integers in the currency's smallest unit here: thousandths for these, hundredths for every other one
+# (also for yen, which has none). The columns are called _cents either way. dashboard.html has the same list.
+THREE_DECIMALS = ("BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND")
+
+
 def db_path(arg=None):
     return Path(arg or os.environ.get("BOOKS_DB") or "books/books.db")
 
@@ -165,12 +171,50 @@ def migrate(conn):
                     WHEN (SELECT COUNT(DISTINCT kind) FROM invoices WHERE party_id = parties.id) = 2 THEN 'both'
                     WHEN EXISTS (SELECT 1 FROM invoices WHERE party_id = parties.id AND kind = 'receivable') THEN 'customer'
                     ELSE 'vendor' END""")
+    if conn.execute("PRAGMA user_version").fetchone()[0] < DB_VERSION:
+        add_third_decimal(conn)
+        conn.execute(f"PRAGMA user_version = {DB_VERSION}")
     conn.commit()
+
+
+def add_third_decimal(conn):
+    """Up to 0.3.0 every currency was kept in hundredths. The same amounts in thousandths for those that have them."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    mine = "currency IN ({})".format(", ".join(f"'{c}'" for c in THREE_DECIMALS))
+    changed = 0
+    for table, columns, key, owner in (  # owner: the table that has the currency
+            ("line_items", ("unit_price", "amount"), "invoice_id", "invoices"),
+            ("payments", ("amount",), "invoice_id", "invoices"),
+            ("payments", ("bank", "book"), "bank_txn_id", "bank_transactions"),
+            ("invoices", ("subtotal", "tax", "total"), "id", "invoices"),
+            ("order_lines", ("unit_price", "amount"), "order_id", "orders"),
+            ("orders", ("subtotal", "tax", "total"), "id", "orders"),
+            ("journal_lines", ("amount",), "id", "journal_lines"),
+            ("bank_transactions", ("amount",), "id", "bank_transactions")):
+        if {table, owner} <= tables:
+            where = f"{key} IN (SELECT id FROM {owner} WHERE {mine})"
+            sets = ", ".join(f"{c}_cents = {c}_cents * 10" for c in columns)
+            changed += conn.execute(f"UPDATE {table} SET {sets} WHERE {where}").rowcount
+    if "bank_transactions" in tables:  # import_statement looks for these too
+        conn.execute(f"UPDATE bank_transactions SET fingerprint = '2dp:' || fingerprint WHERE bank_ref IS NULL AND {mine}")
+    if changed:
+        log(conn, "claude-books", None, "amounts now have three decimals", {"currencies": THREE_DECIMALS, "rows": changed})
 
 
 # ---------- validation helpers ----------
 
-def to_cents(value, field):
+def units(currency):
+    """How many of our integer units make 1 of the currency."""
+    return 1000 if currency in THREE_DECIMALS else 100
+
+
+def fmt(cents, currency, sep=""):
+    """An amount as text, with the decimals its currency has: 1234.50, or 1234.500 for KWD."""
+    per = units(currency)
+    return f"{Decimal(cents) / per:{sep}.{len(str(per)) - 1}f}"
+
+
+def to_cents(value, field, currency):
     if value is None or value == "":
         return None
     try:
@@ -179,7 +223,7 @@ def to_cents(value, field):
         raise ValueError(f"{field}: not a plain number: {value!r} (use 1234.50, no symbols or separators)")
     if not d.is_finite():
         raise ValueError(f"{field}: not a number: {value!r}")
-    return round_cents(d * 100, field)
+    return round_cents(d * units(currency), field)
 
 
 def round_cents(cents, field):
@@ -407,13 +451,13 @@ def ingest(conn, data, actor="claude"):
         errors.append("issue_date: required")
     due_date = check(lambda: to_date(data.get("due_date"), "due_date"))
     currency = check(lambda: to_currency(data.get("currency") or (get_company(conn) or {}).get("base_currency")))
-    total = check(lambda: to_cents(data.get("total"), "total"))
+    total = check(lambda: to_cents(data.get("total"), "total", currency))
     if total is None and not any(e.startswith("total") for e in errors):
         errors.append("total: required")
-    tax = check(lambda: to_cents(data.get("tax"), "tax")) or 0
-    subtotal = check(lambda: to_cents(data.get("subtotal"), "subtotal"))
+    tax = check(lambda: to_cents(data.get("tax"), "tax", currency)) or 0
+    subtotal = check(lambda: to_cents(data.get("subtotal"), "subtotal", currency))
     if not number and issue_date and total is not None:
-        number = f"RECEIPT {issue_date} {Decimal(total) / 100:.2f}"  # the same slip twice is then a duplicate
+        number = f"RECEIPT {issue_date} {fmt(total, currency)}"  # the same slip twice is then a duplicate
     place = str(data.get("place_of_supply") or "").strip() or None
     split = check(lambda: clean_split(data.get("tax_split")))
     reverse = check(lambda: to_flag(data.get("reverse_charge"), "reverse_charge")) or 0
@@ -455,8 +499,8 @@ def ingest(conn, data, actor="claude"):
         except InvalidOperation:
             errors.append(f"{f}.quantity: not a number: {line['quantity']!r}")
             qty = None
-        unit = check(lambda: to_cents(line.get("unit_price"), f"{f}.unit_price"))
-        amount = check(lambda: to_cents(line.get("amount"), f"{f}.amount"))
+        unit = check(lambda: to_cents(line.get("unit_price"), f"{f}.unit_price", currency))
+        amount = check(lambda: to_cents(line.get("amount"), f"{f}.amount", currency))
         if amount is None and qty is not None and unit is not None:
             amount = check(lambda: round_cents(qty * unit, f"{f}.amount"))
         if amount is None:
@@ -537,6 +581,10 @@ def update_invoice(conn, inv_id, fields, actor):
     if before["issue_state"] == "draft" and set(fields) & {"kind", "number", "subtotal", "tax", "total"}:
         raise ValueError("on a draft, totals come from the lines and the number is given when it is issued")
     cols, diff = {}, {}
+    currency = to_currency(fields["currency"]) if "currency" in fields else before["currency"]
+    was, now = units(before["currency"]), units(currency)
+    if was != now:  # the same amounts in the new currency's unit; what is also edited below replaces them
+        cols = {k: round_cents(Decimal(before[k]) * now / was, k) for k in ("subtotal_cents", "tax_cents", "total_cents")}
     for key, value in fields.items():
         if key == "kind":
             if value not in KINDS:
@@ -545,7 +593,7 @@ def update_invoice(conn, inv_id, fields, actor):
         elif key == "party":
             new, old, col = str(value or "").strip(), before["party"], "party_id"
         elif key in ("subtotal", "tax", "total"):
-            new, old, col = to_cents(value, key), before[f"{key}_cents"], f"{key}_cents"
+            new, old, col = to_cents(value, key, currency), cols.get(f"{key}_cents", before[f"{key}_cents"]), f"{key}_cents"
             if new is None and key != "tax":
                 raise ValueError(f"{key}: required")
             new = new or 0
@@ -554,7 +602,7 @@ def update_invoice(conn, inv_id, fields, actor):
             if new is None and key == "issue_date":
                 raise ValueError("issue_date: required")
         elif key == "currency":
-            new, old, col = to_currency(value), before["currency"], "currency"
+            new, old, col = currency, before["currency"], "currency"
         elif key == "account":
             new, old, col = posting_account(conn, value), before["account_code"], "account_code"
         elif key == "reverse_charge":
@@ -592,7 +640,11 @@ def update_invoice(conn, inv_id, fields, actor):
         sets = ", ".join(f"{c} = ?" for c in cols)
         try:
             conn.execute(f"UPDATE invoices SET {sets} WHERE id = ?", (*cols.values(), inv_id))
-            if "tax_split" in cols and before["issue_state"] == "draft":  # tax per part changes a draft's totals
+            if was != now:
+                for table, columns in (("line_items", ("unit_price_cents", "amount_cents")), ("payments", ("amount_cents",))):
+                    conn.execute(f"UPDATE {table} SET " + ", ".join(
+                        f"{c} = CAST(ROUND({c} * {now}.0 / {was}) AS INTEGER)" for c in columns) + " WHERE invoice_id = ?", (inv_id,))
+            if ("tax_split" in cols or was != now) and before["issue_state"] == "draft":  # tax per part changes a draft's totals
                 store_lines(conn, inv_id, [tuple(r) for r in conn.execute(
                     """SELECT description, quantity, unit_price_cents, amount_cents, tax_rate, item_code, unit
                        FROM line_items WHERE invoice_id = ? ORDER BY id""", (inv_id,))])
@@ -655,8 +707,7 @@ def set_status(conn, inv_id, status, actor):
 def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None, actor="claude", bank_txn_id=None, fx=None):
     """fx, from match_txn, is for a bank line in another currency: {"bank_cents", "invoice_rate", "book_cents"}."""
     actor = to_actor(actor)
-    get_row(conn, inv_id)
-    cents = to_cents(amount, "amount")
+    cents = to_cents(amount, "amount", get_row(conn, inv_id)["currency"])
     if not cents or cents <= 0:
         raise ValueError("amount: must be more than zero")
     paid_on = to_date(paid_on, "date") or datetime.date.today().isoformat()
@@ -1050,7 +1101,7 @@ def set_checks(conn, inv_id, data, actor):
 
 # ---------- invoices we create and send ----------
 
-def price_lines(lines):
+def price_lines(lines, currency):
     """Validate lines and work out each amount. Rows match line_items columns."""
     if not isinstance(lines, list) or not lines:
         raise ValueError("lines: at least one line is required")
@@ -1070,7 +1121,7 @@ def price_lines(lines):
         if not qty.is_finite() or not rate.is_finite() or not 0 <= rate <= 100:
             errors.append(f"{f}.tax_rate: a percentage from 0 to 100"); continue
         try:
-            unit = to_cents(line.get("unit_price"), f"{f}.unit_price")
+            unit = to_cents(line.get("unit_price"), f"{f}.unit_price", currency)
         except ValueError as e:
             errors.append(str(e)); continue
         if unit is None:
@@ -1116,9 +1167,11 @@ def clean_split(value):
     return out
 
 
-def tax_by_rate(rows, split=None):
+def tax_by_rate(rows, split=None, stored=None):
     """{rate: [base_cents, tax_cents, [(part name, part rate, part tax_cents)]]}.
-    Tax is rounded once per rate, or once per part when split, as tax authorities require."""
+    Tax is rounded once per rate, or once per part when split, as tax authorities require.
+    stored is the tax already on a saved document, which wins: it can be rounded differently if it was made when all
+    currencies had two decimals."""
     cents = lambda d: int(d.quantize(Decimal(1), ROUND_HALF_UP))
     groups = {}
     for row in rows:
@@ -1130,6 +1183,12 @@ def tax_by_rate(rows, split=None):
             g[1] = sum(part[2] for part in g[2])
         else:
             g[1] = cents(Decimal(g[0]) * Decimal(str(rate)) / 100)
+    off = 0 if stored is None else stored - sum(g[1] for g in groups.values())
+    if off and groups:
+        g = max(groups.values(), key=lambda g: abs(g[1]))
+        g[1] += off
+        if g[2]:
+            g[2][-1] = (*g[2][-1][:2], g[2][-1][2] + off)
     return groups
 
 
@@ -1175,7 +1234,7 @@ def clean_draft(conn, data):
                     "place_of_supply": original["place_of_supply"], "reverse_charge": original["reverse_charge"],
                     "tax_split": json.loads(original["tax_split"]) if original["tax_split"] else None,
                     "lines": [{"description": l["description"], "quantity": l["quantity"],
-                               "unit_price": Decimal(l["unit_price_cents"]) / 100, "tax_rate": l["tax_rate"],
+                               "unit_price": fmt(l["unit_price_cents"], original["currency"]), "tax_rate": l["tax_rate"],
                                "code": l["item_code"], "unit": l["unit"]} for l in get_invoice(conn, original["id"])["lines"]]
                     if doc_type == "credit_note" else None} | {k: v for k, v in data.items() if v is not None}
         elif not any(e.startswith("original_id") for e in errors):
@@ -1185,11 +1244,11 @@ def clean_draft(conn, data):
         errors.append('customer: {"id": contact id} or {"name": ..., "tax_id": ..., "address": ..., "country": ...}')
         customer = {}
     contact = check(lambda: get_contact(conn, int(customer["id"]))["contact"]) if customer.get("id") else None
-    rows = check(lambda: price_lines(data.get("lines"))) or []
-    issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date")) or datetime.date.today().isoformat()
-    due_date = check(lambda: to_date(data.get("due_date"), "due_date"))
     currency = check(lambda: to_currency(data.get("currency") or (contact or {}).get("currency")
                                          or company["base_currency"]))
+    rows = check(lambda: price_lines(data.get("lines"), currency)) or []
+    issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date")) or datetime.date.today().isoformat()
+    due_date = check(lambda: to_date(data.get("due_date"), "due_date"))
     tax_checks = check(lambda: clean_checks(data.get("checks") or [])) or []
     scenario = str(data.get("tax_scenario") or "").strip() or None
     notes = str(data.get("notes") or "").strip() or None
@@ -1232,7 +1291,7 @@ def set_draft_lines(conn, inv_id, lines, actor):
     row = get_row(conn, inv_id)
     if row["issue_state"] != "draft":
         raise ValueError("only a draft's lines can be changed")
-    rows = price_lines(lines)
+    rows = price_lines(lines, row["currency"])
     with conn:
         total = store_lines(conn, inv_id, rows)
         log(conn, actor, inv_id, "lines changed", {"total_cents": [row["total_cents"], total], "lines": len(rows)})
@@ -1344,7 +1403,7 @@ def share(conn, i, pay_to):
     party = conn.execute("SELECT * FROM parties WHERE id = ?", (i["party_id"],)).fetchone()
     us, w = (get_company(conn) or {}).get("legal_name") or "", words(party["language"])
     what = w(DOC_TITLES[i["doc_type"]])
-    money = lambda c: f"{i['currency']} {c / 100:,.2f}"
+    money = lambda c: f"{i['currency']} {fmt(c, i['currency'], ',')}"
     text = [w("Hello,"), "", w("Please find attached {what} {number} from {us} for {amount}.").format(
         what=what if party["language"] else what.lower(), number=i["number"], us=us, amount=money(i["total_cents"]))]
     if i["doc_type"] != "credit_note" and i["balance_cents"] > 0:
@@ -1380,7 +1439,7 @@ def doc_page(conn, doc, lines, party, title, to, banner="", top="", ref="", unti
     co, w = get_company(conn) or {}, words(party["language"])
     if w(title.capitalize()) != title.capitalize():  # the law may ask for the title as it is, so it stays
         title += " / " + w(title.capitalize())
-    money = lambda c: f"{doc['currency']} {c / 100:,.2f}"
+    money = lambda c: f"{doc['currency']} {fmt(c, doc['currency'], ',')}"
     on = lambda name, base: esc(w("{tax} on {amount}").format(tax=name, amount=money(base)))
     rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"],
              l["unit"]) for l in lines]
@@ -1395,7 +1454,7 @@ def doc_page(conn, doc, lines, party, title, to, banner="", top="", ref="", unti
         "".join(f"<tr><td>{on(f'{name} {part_rate:g}%', g[0])}</td><td class=n>{money(t)}</td></tr>"
                 for name, part_rate, t in g[2]) if g[2] else
         f"<tr><td>{on(w('Tax') + f' {rate:g}%', g[0])}</td><td class=n>{money(g[1])}</td></tr>"
-        for rate, g in sorted(tax_by_rate(rows, split).items()))
+        for rate, g in sorted(tax_by_rate(rows, split, doc["tax_cents"]).items()))
     return f"""<!doctype html><html lang="{esc(party['language'] or 'en')}" dir="{LANGUAGES.get(party['language'], {}).get('dir', 'ltr')}"><head><meta charset="utf-8"><title>{esc(doc['number'])}</title>
 <style>
 {DOC_CSS}</style></head><body>
@@ -1574,6 +1633,8 @@ def peppol_invoice(conn, inv_id, buyer_reference=None, delivery_date=None, zero_
     if i["tax_split"]:
         raise ValueError("Peppol has one VAT per rate; this invoice splits its tax (for example CGST and SGST)")
     notes, cur = [], i["currency"]
+    if units(cur) != 100:
+        raise ValueError(f"Peppol BIS allows two decimals and {cur} has three; send the PDF")
     if not buyer_reference:
         buyer_reference = i["number"]
         notes.append("buyer reference set to the invoice number; pass --buyer-reference with the customer's "
@@ -1605,7 +1666,7 @@ def peppol_invoice(conn, inv_id, buyer_reference=None, delivery_date=None, zero_
         if text is not None:
             el.text = str(text)
         return el
-    money = lambda c: f"{Decimal(c) / 100:.2f}"
+    money = lambda c: fmt(c, cur)
     amt = lambda parent, tag, c: add(parent, tag, money(c), currencyID=cur)
 
     add(root, "b:CustomizationID", "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0")
@@ -1733,10 +1794,10 @@ def parse_ubl(data, file_name):
     t = lambda el, path: (el.findtext(path, namespaces=UBL_NS) or "").strip() if el is not None else ""
     cur = t(root, "cbc:DocumentCurrencyCode")
 
-    def amount(el, path):  # exact, unlike to_cents: unit prices may have more than two decimals
+    def amount(el, path):  # exact, unlike to_cents: unit prices may have more decimals than the currency
         text = t(el, path)
         if text:
-            to_cents(text, path)  # refuses text, infinite and absurdly large numbers
+            to_cents(text, path, cur)  # refuses text, infinite and absurdly large numbers
         return Decimal(text) if text else None
 
     def party(path):
@@ -1774,7 +1835,7 @@ def parse_ubl(data, file_name):
         lines.append({k: v for k, v in {
             "description": t(il, "cac:Item/cbc:Name") or t(il, "cac:Item/cbc:Description") or f"Line {t(il, 'cbc:ID')}",
             "quantity": t(il, "cbc:InvoicedQuantity"),
-            "unit_price": f"{unit_price.normalize():f}" if unit_price is not None and unit_price.normalize().as_tuple().exponent >= -2 else None,
+            "unit_price": f"{unit_price.normalize():f}" if unit_price is not None and unit_price.normalize().as_tuple().exponent >= (-3 if cur in THREE_DECIMALS else -2) else None,
             "amount": t(il, "cbc:LineExtensionAmount"),
             "tax_rate": t(il, "cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"),
             "code": t(il, "cac:Item/cac:CommodityClassification/cbc:ItemClassificationCode") or None,
@@ -1822,7 +1883,7 @@ def import_statement(conn, account_id, data, actor="claude"):
         raise ValueError('statement: an object with a non-empty "transactions" list')
     default_cur = acct["currency"] or (get_company(conn) or {}).get("base_currency") or "USD"
     text = lambda v: str(v or "").strip() or None
-    rows, seen = [], {}
+    rows, seen, old_keys = [], {}, {}
     for n, t in enumerate(data["transactions"], 1):
         p = f"transactions[{n}]."
         if not isinstance(t, dict):
@@ -1830,28 +1891,37 @@ def import_statement(conn, account_id, data, actor="claude"):
         unknown = set(t) - set(TXN_FIELDS)
         if unknown:
             raise ValueError(f"{p}unknown fields: {', '.join(sorted(unknown))} (allowed: {', '.join(TXN_FIELDS)})")
-        amount = to_cents(t.get("amount"), p + "amount")
+        currency = to_currency(t.get("currency") or default_cur)
+        amount = to_cents(t.get("amount"), p + "amount", currency)
         if not amount:
             raise ValueError(f"{p}amount: required and not zero (money in positive, money out negative)")
         row = {"account_id": account_id, "booked_on": to_date(t.get("date"), p + "date"), "amount_cents": amount,
-               "currency": to_currency(t.get("currency") or default_cur), "counterparty": text(t.get("counterparty")),
+               "currency": currency, "counterparty": text(t.get("counterparty")),
                "counterparty_iban": re.sub(r"[^0-9A-Z]", "", str(t.get("counterparty_iban") or "").upper()) or None,
                "description": text(t.get("description")), "reference": text(t.get("reference")),
                "bank_ref": text(t.get("bank_ref")), "statement_file": text(data.get("file"))}
         if not row["booked_on"]:
             raise ValueError(f"{p}date: required")
-        key = row["bank_ref"] or "|".join(str(row[k] or "") for k in
-                                          ("booked_on", "amount_cents", "counterparty", "description", "reference"))
+        key_for = lambda amount: row["bank_ref"] or "|".join(
+            str(v or "") for v in (row["booked_on"], amount, row["counterparty"], row["description"], row["reference"]))
+        key = key_for(amount)
         seen[key] = seen.get(key, 0) + 1  # two identical card payments on one day stay two lines
         row["fingerprint"] = f"{account_id}|{key}|{seen[key]}"
+        if currency in THREE_DECIMALS and not row["bank_ref"]:  # it may be here from before, in hundredths (add_third_decimal)
+            key = key_for(round_cents(Decimal(amount) / 10, "amount"))
+            seen["2dp", key] = seen.get(("2dp", key), 0) + 1
+            old_keys[row["fingerprint"]] = f"2dp:{account_id}|{key}|{seen['2dp', key]}"
         rows.append(row)
-    opening = to_cents(data.get("opening_balance"), "opening_balance")
-    closing = to_cents(data.get("closing_balance"), "closing_balance")
-    if opening is not None and closing is not None and opening + sum(r["amount_cents"] for r in rows) != closing:
+    opening = to_cents(data.get("opening_balance"), "opening_balance", default_cur)
+    closing = to_cents(data.get("closing_balance"), "closing_balance", default_cur)
+    if opening is not None and closing is not None and opening + sum(
+            Decimal(r["amount_cents"]) * units(default_cur) / units(r["currency"]) for r in rows) != closing:
         raise ValueError("opening balance + lines does not equal closing balance: a line is missing or misread")
     added = []
     with conn:
         for r in rows:
+            if conn.execute("SELECT 1 FROM bank_transactions WHERE fingerprint = ?", (old_keys.get(r["fingerprint"]),)).fetchone():
+                continue
             cur = conn.execute(f"INSERT OR IGNORE INTO bank_transactions({', '.join(r)}) VALUES ({', '.join('?' * len(r))})",
                                list(r.values()))
             if cur.rowcount:
@@ -1931,16 +2001,16 @@ def exchange(conn, t, inv, open_cents, amount, line_amount, rate):
         raise ValueError(f"rate: must be more than zero ({pair})")
     if used and float(rate) != used[0]:
         raise ValueError(f"rate: an earlier payment of this invoice used {used[0]:g}; use that, or unmatch it first")
-    cents = open_cents if amount in (None, "") else to_cents(amount, "amount")
-    bank = t["unmatched_cents"] if line_amount in (None, "") else to_cents(line_amount, "line_amount")
+    cents = open_cents if amount in (None, "") else to_cents(amount, "amount", inv["currency"])
+    bank = t["unmatched_cents"] if line_amount in (None, "") else to_cents(line_amount, "line_amount", t["currency"])
     if cents <= 0 or bank <= 0:
         raise ValueError("nothing left to match: the line or the invoice is already fully matched")
-    book = round_cents(cents * rate, "rate")
+    book = round_cents(cents * rate * units(t["currency"]) / units(inv["currency"]), "rate")
     if not book:
         raise ValueError(f"rate: too small ({pair})")
     if (amount in (None, "") or line_amount in (None, "")) and abs(bank - book) * 10 > book:
-        raise ValueError(f"{inv['currency']} {cents / 100:,.2f} at that rate is {t['currency']} {book / 100:,.2f}, but the line has "
-                         f"{t['currency']} {bank / 100:,.2f}. Check the rate ({pair}). If the line pays only a part, or more than "
+        raise ValueError(f"{inv['currency']} {fmt(cents, inv['currency'], ',')} at that rate is {t['currency']} {fmt(book, t['currency'], ',')}, but the line has "
+                         f"{t['currency']} {fmt(bank, t['currency'], ',')}. Check the rate ({pair}). If the line pays only a part, or more than "
                          "this invoice, give both amounts")
     return cents, {"bank_cents": bank, "invoice_rate": float(rate), "book_cents": book}
 
@@ -1967,15 +2037,15 @@ def match_txn(conn, txn_id, inv_id, amount=None, actor="claude", line_amount=Non
     elif line_amount not in (None, "") or rate not in (None, ""):
         raise ValueError(f"rate, line_amount: only when the currencies differ; both are in {t['currency']}")
     else:
-        cents = to_cents(amount, "amount") if amount not in (None, "") else min(t["unmatched_cents"], open_cents)
+        cents = to_cents(amount, "amount", t["currency"]) if amount not in (None, "") else min(t["unmatched_cents"], open_cents)
     used = fx["bank_cents"] if fx else cents  # of the line
     if not cents or cents <= 0:
         raise ValueError("nothing left to match: the line or the invoice is already fully matched")
     if used > t["unmatched_cents"]:
-        raise ValueError(f"amount: only {t['unmatched_cents'] / 100:.2f} of this line is unmatched")
+        raise ValueError(f"amount: only {fmt(t['unmatched_cents'], t['currency'])} of this line is unmatched")
     if cents > open_cents:
-        raise ValueError(f"amount: only {open_cents / 100:.2f} is open on it")
-    add_payment(conn, inv_id, Decimal(cents) / 100, t["booked_on"], "bank",
+        raise ValueError(f"amount: only {fmt(open_cents, inv['currency'])} is open on it")
+    add_payment(conn, inv_id, fmt(cents, inv["currency"]), t["booked_on"], "bank",
                 t["reference"] or t["description"], actor, bank_txn_id=txn_id, fx=fx)
     return get_txn_detail(conn, txn_id)
 
@@ -2101,8 +2171,8 @@ def create_journal(conn, data, actor="claude"):
             errors.append(f"{f}: expected an object")
             continue
         acct = check(lambda: get_account(conn, line.get("account")))
-        debit = check(lambda: to_cents(line.get("debit"), f"{f}.debit"))
-        credit = check(lambda: to_cents(line.get("credit"), f"{f}.credit"))
+        debit = check(lambda: to_cents(line.get("debit"), f"{f}.debit", currency))
+        credit = check(lambda: to_cents(line.get("credit"), f"{f}.credit", currency))
         if (debit is None) == (credit is None):
             errors.append(f"{f}: give either debit or credit")
             continue
@@ -2114,7 +2184,7 @@ def create_journal(conn, data, actor="claude"):
             rows.append((acct["code"], amount, str(line.get("memo") or "").strip() or None))
     if not errors and sum(r[1] for r in rows) != 0:
         d = sum(r[1] for r in rows if r[1] > 0); c = -sum(r[1] for r in rows if r[1] < 0)
-        errors.append(f"does not balance: debits {Decimal(d) / 100} and credits {Decimal(c) / 100}")
+        errors.append(f"does not balance: debits {fmt(d, currency)} and credits {fmt(c, currency)}")
     if errors:
         raise ValueError("journal not saved:\n  " + "\n  ".join(errors))
     check_lock(conn, entry_date)
@@ -2250,7 +2320,7 @@ def doc_tax(inv, rows, known_rates=()):
     if inv["issue_state"] == "issued":
         return [{"rate": rate, "taxable_cents": g[0], "tax_cents": g[1],
                  "parts": {n: c for n, _, c in g[2]} if g[2] else {"tax": g[1]}}
-                for rate, g in sorted(tax_by_rate(rows, split).items())]
+                for rate, g in sorted(tax_by_rate(rows, split, inv["tax_cents"]).items())]
     rates = {r[4] for r in rows}
     rate = rates.pop() if len(rates) == 1 and None not in rates else None
     if rate is None and inv["tax_cents"] and inv["subtotal_cents"] and not any(r[4] is not None for r in rows):
@@ -2451,7 +2521,7 @@ def match_filings(conn, data, start, end, source, actor="claude"):
     rows = data.get("invoices") if isinstance(data, dict) else data
     if not isinstance(rows, list):
         raise ValueError('expected a list of {"supplier_tax_id", "number", "taxable", "tax", "total"}')
-    filed, errors = {}, []
+    filed, errors, base = {}, [], (get_company(conn) or {}).get("base_currency")  # authorities report in the country's own
     for n, r in enumerate(rows, 1):
         f = f"invoices[{n}]"
         try:
@@ -2461,7 +2531,7 @@ def match_filings(conn, data, start, end, source, actor="claude"):
             if not tid or not num:
                 raise ValueError(f"{f}: supplier_tax_id and number are required")
             filed[(tid, num)] = {"supplier_tax_id": tid, "number": r.get("number"), "date": to_date(r.get("date"), f"{f}.date"),
-                                 **{k + "_cents": to_cents(r.get(k), f"{f}.{k}") for k in ("taxable", "tax", "total")}}
+                                 **{k + "_cents": to_cents(r.get(k), f"{f}.{k}", base) for k in ("taxable", "tax", "total")}}
         except ValueError as e:
             errors.append(str(e))
     if errors:
@@ -2483,9 +2553,9 @@ def match_filings(conn, data, start, end, source, actor="claude"):
                     "tax_cents": b["tax_cents"], "total_cents": b["total_cents"]}
             if f:
                 found.add(key)
-                diffs = [f"{k} {Decimal(f[k + '_cents']) / 100} filed, {Decimal(b[k + '_cents'] if k != 'taxable' else b['subtotal_cents']) / 100} on the bill"
+                diffs = [f"{k} {fmt(f[k + '_cents'], base)} filed, {fmt(b[k + '_cents'] if k != 'taxable' else b['subtotal_cents'], base)} on the bill"
                          for k in ("taxable", "tax", "total") if f[k + "_cents"] is not None
-                         and abs(f[k + "_cents"] - (b["subtotal_cents"] if k == "taxable" else b[k + "_cents"])) > 100]
+                         and abs(f[k + "_cents"] - (b["subtotal_cents"] if k == "taxable" else b[k + "_cents"])) > units(base)]
                 result, detail = ("warn", "amounts differ: " + "; ".join(diffs)) if diffs else ("pass", "in the supplier's filing")
                 out["differs" if diffs else "matched"].append({**bill, "filed": f, **({"differences": diffs} if diffs else {})})
             else:
@@ -2553,7 +2623,7 @@ def list_recurring(conn):
     for r in conn.execute("""SELECT r.*, p.name AS party FROM recurring r JOIN parties p ON p.id = r.party_id
                              ORDER BY r.paused, r.next_date, r.id"""):
         d = json.loads(r["draft"])
-        rows = price_lines(d["lines"])
+        rows = price_lines(d["lines"], d["currency"])
         tax = sum(g[1] for g in tax_by_rate(rows, clean_split(d.get("tax_split"))).values())
         state = "ended" if r["until"] and r["next_date"] > r["until"] else "paused" if r["paused"] else "active"
         out.append({**dict(r), "draft": d, "currency": d["currency"], "total_cents": sum(l[3] for l in rows) + tax, "state": state})
@@ -2619,7 +2689,7 @@ def reminder(conn, row):
     """A reminder email to check and send yourself, for a customer invoice that is overdue. None if it is not."""
     if row["kind"] != "receivable" or row["status"] != "approved" or not row["days_overdue"]:
         return None
-    money = lambda c: f"{row['currency']} {Decimal(c) / 100:,.2f}"
+    money = lambda c: f"{row['currency']} {fmt(c, row['currency'], ',')}"
     what, days = DOC_TITLES[row["doc_type"]].lower(), row["days_overdue"]
     us = (get_company(conn) or {}).get("legal_name") or ""
     last = conn.execute("SELECT at, detail FROM audit_log WHERE invoice_id = ? AND action = ? ORDER BY id DESC LIMIT 1",
@@ -2674,11 +2744,11 @@ def create_order(conn, data, actor="claude"):
         errors.append(f'{k["role"]}: {{"id": contact id}} or {{"name": ..., "tax_id": ..., "address": ..., "country": ...}}')
         who = {}
     contact = check(lambda: get_contact(conn, int(who["id"]))["contact"]) if who.get("id") else None
-    rows = check(lambda: price_lines(data.get("lines"))) or []
-    issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date")) or datetime.date.today().isoformat()
-    valid_until = check(lambda: to_date(data.get("valid_until"), "valid_until"))
     currency = check(lambda: to_currency(data.get("currency") or (contact or {}).get("currency")
                                          or get_company(conn)["base_currency"]))
+    rows = check(lambda: price_lines(data.get("lines"), currency)) or []
+    issue_date = check(lambda: to_date(data.get("issue_date"), "issue_date")) or datetime.date.today().isoformat()
+    valid_until = check(lambda: to_date(data.get("valid_until"), "valid_until"))
     split = check(lambda: clean_split(data.get("tax_split")))
     if errors:
         raise ValueError(f"{k['title'].lower()} not saved:\n  " + "\n  ".join(errors))
@@ -2754,7 +2824,7 @@ def invoice_from_quote(conn, order_id, actor="claude"):
         "tax_split": json.loads(o["tax_split"]) if o["tax_split"] else None,
         "notes": f"As quoted in {o['number']}." + (f"\n{o['notes']}" if o["notes"] else ""),
         "lines": [{"description": l["description"], "quantity": l["quantity"],
-                   "unit_price": Decimal(l["unit_price_cents"]) / 100, "tax_rate": l["tax_rate"], "code": l["item_code"],
+                   "unit_price": fmt(l["unit_price_cents"], o["currency"]), "tax_rate": l["tax_rate"], "code": l["item_code"],
                    "unit": l["unit"]} for l in d["lines"]]})
     with conn:
         inv_id = insert_draft(conn, draft, actor)
@@ -2791,7 +2861,7 @@ def po_check(conn, inv_id):
     bill = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
     d = get_order(conn, bill["order_id"])
     po, issues = d["order"], []
-    money = lambda c: f"{Decimal(c) / 100:.2f}"
+    money = lambda c: fmt(c, po["currency"])
     if bill["party_id"] != po["party_id"]:
         issues.append(f"the PO is to {po['party']}")
     if bill["currency"] != po["currency"]:
@@ -2812,7 +2882,7 @@ def po_check(conn, inv_id):
         o = min(same, key=lambda o: (l["unit_price_cents"] not in (None, o["unit_price_cents"]),
                                      (l["quantity"] or 0) > o["quantity"]))
         if l["unit_price_cents"] is not None and l["unit_price_cents"] != o["unit_price_cents"]:
-            issues.append(f"{l['description']}: unit price {money(l['unit_price_cents'])}, PO {money(o['unit_price_cents'])}")
+            issues.append(f"{l['description']}: unit price {fmt(l['unit_price_cents'], bill['currency'])}, PO {money(o['unit_price_cents'])}")
         if l["quantity"] is not None and l["quantity"] > o["quantity"]:
             issues.append(f"{l['description']}: quantity {l['quantity']:g}, PO ordered {o['quantity']:g}")
     billed = conn.execute("""SELECT COALESCE(SUM(CASE doc_type WHEN 'credit_note' THEN -total_cents ELSE total_cents END), 0)

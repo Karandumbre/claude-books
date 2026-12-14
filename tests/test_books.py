@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,7 +89,7 @@ class BooksTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 books.ingest(self.conn, data)
         with self.assertRaisesRegex(ValueError, "amount: too large"):
-            books.price_lines([{**line, "quantity": "1e30"}])
+            books.price_lines([{**line, "quantity": "1e30"}], "EUR")
         f, out = Path(self.tmp.name) / "list.json", io.StringIO()
         f.write_text(json.dumps([SAMPLE, "oops"]))
         with contextlib.redirect_stdout(out):
@@ -100,7 +101,7 @@ class BooksTest(unittest.TestCase):
         line = {"description": "x", "quantity": "0.5", "unit_price": "0.25"}
         row = books.ingest(self.conn, {**SAMPLE, "lines": [line]})
         self.assertEqual(books.get_invoice(self.conn, row["id"])["lines"][0]["amount_cents"], 13)
-        self.assertEqual(books.price_lines([line])[0][3], 13)
+        self.assertEqual(books.price_lines([line], "EUR")[0][3], 13)
 
     def test_duplicate_refused_case_insensitive_party(self):
         books.ingest(self.conn, SAMPLE)
@@ -690,6 +691,131 @@ class ExchangeTest(unittest.TestCase):
         self.assertEqual(cli(["--db", str(self.db), "match", str(txn), str(inv), "--amount", "500", "--line-amount", "455",
                               "--rate", "0.92"]), 0)
         self.assertEqual(books.get_row(self.conn, inv)["balance_cents"], 50000)
+
+
+class ThreeDecimalsTest(unittest.TestCase):
+    """KWD and the other currencies with thousandths."""
+    tearDown = BooksTest.tearDown
+
+    def setUp(self):
+        BooksTest.setUp(self)
+        books.set_company(self.conn, {"legal_name": "Gulf Trading", "country": "KW", "base_currency": "KWD"}, "Noor")
+        self.acct = books.add_bank_account(self.conn, None, {"account_number": "77", "currency": "KWD"}, "Noor")["id"]
+
+    def bill(self, number="B-1", **extra):
+        b = books.ingest(self.conn, {"kind": "payable", "party": "Vendor", "number": number, "issue_date": "2026-11-01",
+                                     "subtotal": "1.234", "tax": "0.062", "total": "1.296",
+                                     "lines": [{"description": "Tea", "quantity": "2", "unit_price": "0.617"}], **extra})
+        return books.set_status(self.conn, b["id"], "approved", "Noor")
+
+    def line(self, *amounts, **extra):
+        return books.import_statement(self.conn, self.acct, {"transactions": [
+            {"date": "2026-12-01", "amount": a, "description": "x"} for a in amounts], **extra})
+
+    def dump(self, conn=None):
+        """Every amount in the books, as its value and not as the integer stored."""
+        conn, out = conn or self.conn, []
+        for table, columns, cur in (
+                ("invoice_view", "id, subtotal_cents, tax_cents, total_cents, paid_cents, balance_cents", "currency"),
+                ("line_items JOIN invoices i ON i.id = invoice_id", "line_items.id, unit_price_cents, amount_cents", "i.currency"),
+                ("payment_view", "id, amount_cents", "currency"), ("payment_view", "id, bank_cents, book_cents", "paid_currency"),
+                ("bank_txn_view", "id, amount_cents, unmatched_cents", "currency"),
+                ("orders", "id, subtotal_cents, tax_cents, total_cents", "currency"),
+                ("order_lines JOIN orders o ON o.id = order_id", "order_lines.id, unit_price_cents, amount_cents", "o.currency"),
+                ("journal_lines", "id, amount_cents", "currency"), ("ledger", "source_id, amount_cents", "currency")):
+            out.append(sorted(((r[0], r[1], *(None if c is None else Decimal(c) / books.units(r[0]) for c in r[2:]))
+                              for r in conn.execute(f"SELECT {cur}, {columns} FROM {table}")), key=str))
+        return out
+
+    def test_bill_paid_from_the_bank(self):
+        b = self.bill()
+        self.assertEqual((b["total_cents"], b["flags"].count("line")), (1296, 0))
+        self.line("-1.296", opening_balance="10.500", closing_balance="9.204")
+        txn = books.list_txns(self.conn)[0]["id"]
+        with self.assertRaisesRegex(ValueError, "only 1.296 of this line"):
+            books.match_txn(self.conn, txn, b["id"], "1.297")
+        books.match_txn(self.conn, txn, b["id"])
+        self.assertEqual(books.get_row(self.conn, b["id"])["payment_state"], "paid")
+        with self.assertRaisesRegex(ValueError, "closing balance"):
+            self.line("-1", opening_balance="10.500", closing_balance="9.501")
+
+    def test_paid_in_another_currency(self):
+        b = self.bill(currency="USD", subtotal="100", tax="0", total="100", lines=[])
+        self.line("-30.800")
+        d = books.match_txn(self.conn, books.list_txns(self.conn)[0]["id"], b["id"], rate="0.3075")
+        self.assertEqual((d["payments"][0]["book_cents"], d["payments"][0]["fx_gain_cents"]), (30750, -50))
+        b = self.bill("B-2")
+        eur = books.add_bank_account(self.conn, None, {"iban": IBAN_B, "currency": "EUR"}, "Noor")["id"]
+        books.import_statement(self.conn, eur, {"transactions": [{"date": "2026-12-01", "amount": "-3.67"}]})
+        d = books.match_txn(self.conn, books.list_txns(self.conn)[0]["id"], b["id"], rate="2.8")
+        self.assertEqual((d["payments"][0]["book_cents"], d["payments"][0]["fx_gain_cents"]), (363, -4))
+
+    def test_our_invoice_and_quote(self):
+        data = {"customer": {"name": "Blue Fern", "country": "KW"}, "lines": [{"description": "Rent", "unit_price": "1234.567", "tax_rate": "5"}]}
+        inv = books.create_draft(self.conn, data)
+        self.assertEqual(inv["total_cents"], 1234567 + 61728)
+        self.assertIn("KWD 1,296.295", books.render_invoice(self.conn, inv["id"]))
+        quote = books.create_order(self.conn, {"type": "quote", **data})["order"]
+        self.assertEqual(books.invoice_from_quote(self.conn, quote["id"])["invoice"]["total_cents"], 1296295)
+        self.assertIn("1,234.567", books.render_order(self.conn, quote["id"]))
+        issued = books.issue_invoice(self.conn, inv["id"], "Noor")
+        issued = issued.get("invoice", issued)
+        self.assertIn("KWD 1,296.295", books.get_invoice(self.conn, issued["id"])["share"]["text"])
+        note = books.create_draft(self.conn, {"doc_type": "credit_note", "original_id": issued["id"]})
+        self.assertEqual(note["total_cents"], 1296295)
+        with self.assertRaisesRegex(ValueError, "two decimals"):
+            books.peppol_invoice(self.conn, issued["id"])
+
+    def test_changing_the_currency_keeps_the_amounts(self):
+        b = books.ingest(self.conn, {"kind": "payable", "party": "Vendor", "number": "X", "issue_date": "2026-11-01", "currency": "EUR",
+                                     "subtotal": "100", "tax": "21", "total": "121", "lines": [{"description": "a", "quantity": "1", "unit_price": "100"}]})
+        books.add_payment(self.conn, b["id"], "21")
+        was = [r[2:] for part in self.dump()[:3] for r in part]
+        b = books.update_invoice(self.conn, b["id"], {"currency": "KWD"}, "Noor")
+        self.assertEqual((b["total_cents"], [r[2:] for part in self.dump()[:3] for r in part]), (121000, was))
+        b = books.update_invoice(self.conn, b["id"], {"total": "121.5", "currency": "EUR"}, "Noor")
+        self.assertEqual((b["total_cents"], b["subtotal_cents"], b["balance_cents"]), (12150, 10000, 10050))
+
+    def test_books_from_before_keep_their_value(self):
+        self.bill(subtotal="1.23", tax="0.06", total="1.29", lines=[{"description": "Tea", "quantity": "1", "unit_price": "1.23"}])
+        eur = self.bill("E-1", currency="EUR", subtotal="10", tax="2", total="12", lines=[])
+        self.line("-3.700", "-1.290", "-1.290")
+        books.match_txn(self.conn, 1, eur["id"], rate="0.31")
+        books.match_txn(self.conn, 2, 1)
+        data = {"customer": {"name": "Blue Fern"}, "lines": [{"description": "Rent", "unit_price": "1.23", "tax_rate": "5"}]}
+        books.create_order(self.conn, {"type": "quote", **data})
+        inv = books.issue_invoice(self.conn, books.create_draft(self.conn, data)["id"], "Noor")
+        inv_id = inv.get("invoice", inv)["id"]
+        self.conn.execute("UPDATE invoices SET tax_cents = 60, total_cents = 1290 WHERE id = ?", (inv_id,))  # as 0.3.0 rounded it
+        self.conn.execute("UPDATE orders SET tax_cents = 60, total_cents = 1290")
+        books.create_journal(self.conn, {"date": "2026-01-01", "memo": "Start", "lines": [
+            {"account": "1000", "debit": "5.5"}, {"account": "3000", "credit": "5.5"}]})
+        before = self.dump()
+        # back to how 0.3.0 stored it
+        kwd = "currency = 'KWD'"
+        for table, columns, where in (
+                ("line_items", "unit_price amount", f"invoice_id IN (SELECT id FROM invoices WHERE {kwd})"),
+                ("payments", "amount", f"invoice_id IN (SELECT id FROM invoices WHERE {kwd})"), ("payments", "bank book", "1"),
+                ("order_lines", "unit_price amount", "1"), ("orders", "subtotal tax total", kwd), ("invoices", "subtotal tax total", kwd),
+                ("journal_lines", "amount", kwd), ("bank_transactions", "amount", kwd)):
+            self.conn.execute(f"UPDATE {table} SET " + ", ".join(f"{c}_cents = {c}_cents / 10" for c in columns.split()) + f" WHERE {where}")
+        for n, (amount, count) in enumerate(((-370, 1), (-129, 1), (-129, 2)), 1):
+            self.conn.execute("UPDATE bank_transactions SET fingerprint = ? WHERE id = ?",
+                              (f"{self.acct}|2026-12-01|{amount}||x||{count}", n))
+        self.conn.execute("PRAGMA user_version = 0")
+        self.conn.commit()
+        for _ in range(2):  # the second time it must change nothing
+            with contextlib.closing(books.connect(self.db)) as conn:
+                self.assertEqual(self.dump(conn), before)
+                self.assertEqual(conn.execute("SELECT total_cents FROM invoices WHERE id = 1").fetchone()[0], 1290)
+                self.assertEqual(books.show_invoice(conn, inv_id)["rates"][0]["tax_cents"], 60)  # still what we sent
+                self.assertIn("KWD 0.060", books.render_invoice(conn, inv_id))
+        again = self.line("-1.290", "-1.290", "-3.701", "-1.294")  # two were there; 3.701 was kept as 3.70
+        self.assertEqual((again["imported"], again["already_imported"]), (1, 3))
+
+    def test_dashboard_knows_the_same_currencies(self):
+        page = (ROOT / "scripts" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(re.search(r"threeDecimals = (\[.*?\])", page)[1]), list(books.THREE_DECIMALS))
 
 
 class LedgerTest(unittest.TestCase):

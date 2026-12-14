@@ -251,7 +251,8 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
   flagged **BANK DETAILS CHANGED**, the classic invoice-fraud pattern. IBANs and BICs are checked for format and
   check digits. Account numbers are never edited in place: the old one is retired and kept for the record.
 - A new UPI ID makes its account unverified until a person confirms it, and Claude cannot add payment links.
-- Money is stored as integer cents. Amounts in different currencies are never added together.
+- Money is stored as integers: cents, or thousandths for currencies with three decimals (BHD, IQD, JOD, KWD, LYD,
+  OMR, TND). Amounts in different currencies are never added together.
 - The dashboard listens on 127.0.0.1 only, rejects requests for other host names, and only accepts
   JSON posts, so other websites open in your browser cannot change your books. It has no login:
   do not expose it to a network without putting authentication in front of it.
@@ -262,8 +263,8 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 It tracks invoices, bills, payments and contacts, creates quotes, purchase orders, one-off and recurring invoices to send, drafts payment reminders, and matches bank statement lines to them. Peppol credit notes are not supported yet (credit notes are printed),
 and e-invoices are sent or uploaded by you: there is no direct Peppol or tax portal connection. It keeps a double-entry ledger with profit and loss and a balance
 sheet and prepares tax return data, but does not file tax returns, close years, depreciate assets on its own, or
-handle several companies. Open invoices in other currencies are not revalued at year end, amounts have two decimals (so not
-the third one of Kuwaiti or Tunisian dinars), and lines
+handle several companies. Open invoices in other currencies are not revalued at year end, Peppol
+files cannot be made in currencies with three decimals, and lines
 are not fetched from the bank automatically. Line items cannot be edited in the dashboard
 (header fields and totals can).
 

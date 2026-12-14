@@ -1,5 +1,6 @@
 -- claude-books schema. Safe to run on every connect: tables are created once, views are rebuilt.
--- Money is stored as integer cents to avoid floating-point rounding.
+-- Money is stored as integers to avoid floating-point rounding: hundredths, or thousandths for the currencies in
+-- books.THREE_DECIMALS. The columns are called _cents either way.
 PRAGMA foreign_keys = ON;
 
 -- The business these books belong to. One row. Used to tell payables from receivables.

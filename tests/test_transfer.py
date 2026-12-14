@@ -125,6 +125,26 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(totals["Output CGST"] + totals["Output SGST"], Decimal("-162.01"))
         self.assertEqual(totals["Sales"], Decimal("-900.01"))
 
+    def test_three_decimals_survive_the_round_trip(self):
+        def kwd(conn):
+            conn.execute("UPDATE company SET base_currency = 'KWD'")
+            conn.commit()
+        kwd(self.conn)
+        inv = books.ingest(self.conn, {"kind": "payable", "party": "Gulf", "number": "G-1", "issue_date": "2026-11-01",
+                                       "total": "1234.567", "lines": [{"description": "x", "quantity": "1", "unit_price": "1234.567"}]})
+        books.set_status(self.conn, inv["id"], "approved", "Asha")
+        books.add_payment(self.conn, inv["id"], "0.067", "2026-11-02")
+        path, files = self.files(self.conn)
+        for name in ("invoices.csv", "invoice_lines.csv", "ledger.csv"):
+            self.assertIn(b"1234.567", files[name], name)
+        self.assertIn("1234.567", files["tally-2-vouchers.xml"].decode("utf-16"))
+        other = self.new_books("b")
+        kwd(other)
+        self.assertEqual(transfer.import_file(other, path)["not_imported"], [])
+        self.assertEqual([r["balance_cents"] for r in books.list_invoices(other)], [1234500])
+        transfer.import_file(other, self.put("Number,Name,Date,Open balance\nG-2,Gulf,2026-11-01,\"7,234.567\"\n"), kind="payable")
+        self.assertEqual(books.list_invoices(other)[-1]["total_cents"], 7234567)
+
     def test_tally_takes_payments_in_another_currency(self):
         c = self.conn
         for currency, line_currency, amount, rate in (("USD", "INR", "82500", "84"), ("INR", "USD", "12", "0.012")):

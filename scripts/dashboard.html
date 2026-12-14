@@ -131,17 +131,21 @@ const actorEl = $("#actor");
 actorEl.value = localStorage.actor || "";
 actorEl.addEventListener("change", () => localStorage.actor = actorEl.value.trim());
 
-const dec = c => c == null ? "" : (c / 100).toFixed(2);
+// Amounts come as integers: thousandths for these currencies, hundredths for the others. books.py has the same list.
+const threeDecimals = ["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"];
+const places = cur => threeDecimals.includes(cur) ? 3 : 2;
+const dec = (c, cur) => c == null ? "" : (c / 10 ** places(cur)).toFixed(places(cur));
 const money = (c, cur) => {
   if (c == null) return "";
-  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD" }).format(c / 100); }
-  catch { return dec(c) + " " + esc(cur); }
+  const digits = places(cur) === 3 ? { minimumFractionDigits: 3, maximumFractionDigits: 3 } : {};
+  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD", ...digits }).format(c / 10 ** places(cur)); }
+  catch { return dec(c, cur) + " " + esc(cur); }
 };
 const docType = i => T({credit_note: "Credit note", debit_note: "Debit note"}[i.doc_type]
   || (i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill"));
 // A payment from a bank line in another currency: what the bank moved, both rates, and the difference.
-const fxNote = p => p.bank_cents == null ? "" : H`<div class="bar" style="margin:2px 0 0;white-space:normal">${esc(p.paid_currency)} ${dec(p.bank_cents)} ·
-  ${T("rate {0}, on the invoice date {1}", +(p.bank_cents / p.amount_cents).toPrecision(6), p.invoice_rate)}${p.fx_gain_cents
+const fxNote = p => p.bank_cents == null ? "" : H`<div class="bar" style="margin:2px 0 0;white-space:normal">${esc(p.paid_currency)} ${dec(p.bank_cents, p.paid_currency)} ·
+  ${T("rate {0}, on the invoice date {1}", +(dec(p.bank_cents, p.paid_currency) / dec(p.amount_cents, p.currency)).toPrecision(6), p.invoice_rate)}${p.fx_gain_cents
     ? " · " + T(p.fx_gain_cents > 0 ? "exchange gain {0}" : "exchange loss {0}", money(Math.abs(p.fx_gain_cents), p.paid_currency)) : ""}</div>`;
 const flags = text => esc(String(text ?? "").split("; ").map(f => {
   const m = f.match(/^(no tax rules saved for )([A-Z]{2})( yet, so tax was not checked)$/);
@@ -415,7 +419,7 @@ function renderDetail(d) {
   const i = d.invoice, aside = $("#detail");
   state.contact = state.txn = state.order = null; showPanel();
   const field = (name, label, value, type = "text", cls = "") =>
-    H`<label class="${cls}">${T(label)}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
+    H`<label class="${cls}">${T(label)}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="any"' : ""}></label>`;
   aside.innerHTML = H`
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
       <div><strong>${T(i.kind === "payable" ? "{0} from {1}" : "{0} to {1}", docType(i), esc(i.party))}</strong><br>
@@ -439,9 +443,9 @@ function renderDetail(d) {
       ${field("party", i.kind === "payable" ? "Vendor" : "Customer", i.party, "text", "wide")}
       ${field("issue_date", "Issue date", i.issue_date, "date")}
       ${field("due_date", "Due date", i.due_date, "date")}
-      ${field("subtotal", "Subtotal", dec(i.subtotal_cents), "number")}
-      ${field("tax", "Tax", dec(i.tax_cents), "number")}
-      ${field("total", "Total", dec(i.total_cents), "number")}
+      ${field("subtotal", "Subtotal", dec(i.subtotal_cents, i.currency), "number")}
+      ${field("tax", "Tax", dec(i.tax_cents, i.currency), "number")}
+      ${field("total", "Total", dec(i.total_cents, i.currency), "number")}
       ${field("currency", "Currency", i.currency)}
       <label>Reverse charge (buyer pays the VAT)<select name="reverse_charge">
         <option value="0">No</option><option value="1"${i.reverse_charge ? " selected" : ""}>Yes</option></select></label>
@@ -465,11 +469,11 @@ function renderDetail(d) {
     ${i.issue_state === "draft" ? "" : H`    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
     ${d.payments.length ? H`<div class="table-wrap"><table><thead><tr><th>Date</th><th class="num">Amount</th><th>Method</th><th>Ref</th><th></th></tr></thead><tbody>
       ${d.payments.map(p => H`<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}${fxNote(p)}</td><td>${esc(p.method)}</td>
-        <td>${esc(p.reference)}</td><td><button class="link" data-del-payment="${p.id}" aria-label="Remove payment of ${dec(p.amount_cents)}">remove</button></td></tr>`).join("")}
+        <td>${esc(p.reference)}</td><td><button class="link" data-del-payment="${p.id}" aria-label="Remove payment of ${dec(p.amount_cents, i.currency)}">remove</button></td></tr>`).join("")}
       </tbody></table></div>` : ""}
     <form class="grid" id="pay" style="margin-top:8px">
       ${field("paid_on", "Date", today(), "date")}
-      ${field("amount", "Amount", i.balance_cents > 0 ? dec(i.balance_cents) : "", "number")}
+      ${field("amount", "Amount", i.balance_cents > 0 ? dec(i.balance_cents, i.currency) : "", "number")}
       ${field("method", "Method", "")}
       ${field("reference", "Reference", "")}
       <div class="actions wide"><button class="btn" type="submit">Record payment</button></div>
@@ -628,20 +632,20 @@ document.addEventListener("submit", e => {
 // ---------- invoices you send ----------
 
 function linesTable(d) {
-  const taxed = d.lines.some(l => l.tax_rate != null), coded = d.lines.some(l => l.item_code);
+  const cur = d.invoice.currency, taxed = d.lines.some(l => l.tax_rate != null), coded = d.lines.some(l => l.item_code);
   return H`<h2>Line items</h2>` + (d.lines.length ? H`<div class="table-wrap"><table><thead><tr><th>Description</th>${coded ? "<th>Code</th>" : ""}
     <th class="num">Qty</th><th class="num">Unit price</th>${taxed ? H`<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
     ${d.lines.map(l => H`<tr><td style="white-space:normal">${esc(l.description)}</td>${coded ? H`<td>${esc(l.item_code)}</td>` : ""}<td class="num">${l.quantity ?? ""}${l.unit ? " " + esc(l.unit) : ""}</td>
-      <td class="num">${dec(l.unit_price_cents)}</td>${taxed ? H`<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
-      <td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>` : H`<p class="bar">None extracted.</p>`);
+      <td class="num">${dec(l.unit_price_cents, cur)}</td>${taxed ? H`<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
+      <td class="num">${dec(l.amount_cents, cur)}</td></tr>`).join("")}</tbody></table></div>` : H`<p class="bar">None extracted.</p>`);
 }
 
-const lineRow = (l = {}) => H`<tr>
+const lineRow = (l = {}, cur) => H`<tr>
   <td><input name="description" value="${esc(l.description)}" aria-label="Description" style="width:100%"></td>
   <td><input name="code" value="${esc(l.item_code)}" aria-label="Item code, e.g. HSN or SAC" size="6"></td>
   <td><input name="quantity" value="${l.quantity ?? 1}" aria-label="Quantity" size="4" inputmode="decimal"></td>
   <td><input name="unit" value="${esc(l.unit)}" aria-label="Unit, e.g. NOS or KGS" size="4"></td>
-  <td><input name="unit_price" value="${dec(l.unit_price_cents)}" aria-label="Unit price" size="8" inputmode="decimal"></td>
+  <td><input name="unit_price" value="${dec(l.unit_price_cents, cur)}" aria-label="Unit price" size="8" inputmode="decimal"></td>
   <td><input name="tax_rate" value="${l.tax_rate ?? ""}" aria-label="Tax rate, percent" size="4" inputmode="decimal"></td>
   <td><button class="link" type="button" data-remove-line aria-label="Remove line">✕</button></td></tr>`;
 
@@ -660,7 +664,7 @@ function draftEditor(d) {
     <label>Place of supply (if required)<input name="place_of_supply" value="${esc(i.place_of_supply)}" placeholder="e.g. Maharashtra (27)"></label>
     <label>Tax split (if required)<input name="tax_split" value="${esc(splitText(i.tax_split))}" placeholder="e.g. CGST 50, SGST 50"></label>
     <div class="wide table-wrap"><table id="draft-lines"><thead><tr><th>Description</th><th>Code</th><th>Qty</th><th>Unit</th><th>Unit price</th><th>Tax %</th><th></th></tr></thead>
-      <tbody>${lines.map(lineRow).join("")}</tbody></table>
+      <tbody>${lines.map(l => lineRow(l, i.currency)).join("")}</tbody></table>
       <button class="link" type="button" id="add-line" style="margin-top:6px">+ Add line</button></div>
     <label class="wide">Notes printed on the invoice<textarea name="notes" placeholder="e.g. VAT reverse charged">${esc(i.notes)}</textarea></label>
     ${i.id ? H`<p class="wide" style="margin:0">Subtotal ${money(i.subtotal_cents, i.currency)} · tax ${money(i.tax_cents, i.currency)} ·

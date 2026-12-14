@@ -64,8 +64,8 @@ def unguard(text):
     return text[1:] if text[:1] == "'" and text[1:].startswith(RISKY) else text
 
 
-def money(cents):
-    return "" if cents is None else f"{Decimal(cents) / 100:.2f}"
+def money(cents, currency):
+    return "" if cents is None else books.fmt(cents, currency)
 
 
 def plain(n):
@@ -104,7 +104,7 @@ def export_zip(conn, start=None, end=None):
            LEFT JOIN invoices o ON o.id = i.original_id
            WHERE i.status = 'approved' AND i.issue_date BETWEEN ? AND ? ORDER BY i.issue_date, i.id""", (lo, hi)).fetchall()
     payments = conn.execute(
-        """SELECT i.kind, p.name, i.number, m.paid_on, m.amount_cents, m.method, m.reference
+        """SELECT i.kind, p.name, i.number, m.paid_on, m.amount_cents, m.method, m.reference, i.currency
            FROM payments m JOIN invoices i ON i.id = m.invoice_id JOIN parties p ON p.id = i.party_id
            WHERE i.status = 'approved' AND m.paid_on BETWEEN ? AND ? ORDER BY m.paid_on, m.id""", (lo, hi)).fetchall()
     ledger = books.ledger_entries(conn, start, end)
@@ -117,18 +117,18 @@ def export_zip(conn, start=None, end=None):
             f"SELECT {', '.join(books.CONTACT_FIELDS)} FROM parties ORDER BY id")),
         "invoices.csv": to_csv(INVOICE_COLS, [(
             i["kind"], i["party"], i["number"], i["doc_type"], i["original_number"], i["issue_date"], i["due_date"],
-            i["currency"], *(Decimal(money(i[f"{c}_cents"])) for c in ("subtotal", "tax", "total")), i["account_code"],
+            i["currency"], *(Decimal(money(i[f"{c}_cents"], i["currency"])) for c in ("subtotal", "tax", "total")), i["account_code"],
             i["place_of_supply"], ", ".join(f"{p['name']} {plain(p['share'])}" for p in json.loads(i["tax_split"] or "[]")),
             i["reverse_charge"], i["tax_scenario"], i["notes"]) for i in invoices]),
         "invoice_lines.csv": to_csv(LINE_COLS, [(
             i["kind"], i["party"], i["number"], l["description"], plain(l["quantity"]) and Decimal(plain(l["quantity"])),
-            l["unit_price_cents"] is not None and Decimal(money(l["unit_price_cents"])) or money(l["unit_price_cents"]),
-            Decimal(money(l["amount_cents"])), plain(l["tax_rate"]), l["item_code"], l["unit"])
+            "" if l["unit_price_cents"] is None else Decimal(money(l["unit_price_cents"], i["currency"])),
+            Decimal(money(l["amount_cents"], i["currency"])), plain(l["tax_rate"]), l["item_code"], l["unit"])
             for i in invoices for l in lines.get(i["id"], [])]),
-        "payments.csv": to_csv(PAYMENT_COLS, [(*p[:4], money(p[4]), *p[5:]) for p in payments]),
+        "payments.csv": to_csv(PAYMENT_COLS, [(*p[:4], money(p[4], p["currency"]), *p[5:7]) for p in payments]),
         "ledger.csv": to_csv(LEDGER_COLS, [(
             e["entry_date"], e["source"], e["source_id"], e["memo"], e["account_code"], e["account_name"], e["account_type"],
-            e["currency"], money(max(e["amount_cents"], 0)), money(max(-e["amount_cents"], 0))) for e in ledger]),
+            e["currency"], money(max(e["amount_cents"], 0), e["currency"]), money(max(-e["amount_cents"], 0), e["currency"])) for e in ledger]),
     }
     masters, vouchers, notes = tally_files(conn, company, ledger, lines)
     files["tally-1-masters.xml"], files["tally-2-vouchers.xml"] = masters, vouchers
@@ -293,26 +293,26 @@ def tally_files(conn, company, ledger, lines):
             line = el(v, "ALLLEDGERENTRIES.LIST")
             el(line, "LEDGERNAME", name)
             el(line, "ISDEEMEDPOSITIVE", "Yes" if cents > 0 else "No")
-            el(line, "AMOUNT", money(-cents))  # Tally writes debits as negative
+            el(line, "AMOUNT", money(-cents, base))  # Tally writes debits as negative
             if bill:
                 box = el(line, "BILLALLOCATIONS.LIST")
                 el(box, "NAME", bill[1])
                 el(box, "BILLTYPE", bill[0])
-                el(box, "AMOUNT", money(-cents))
+                el(box, "AMOUNT", money(-cents, base))
     return (*(ET.tostring(x, encoding="utf-16", xml_declaration=True) for x in (masters, vouchers)), notes)
 
 
 # ---------- import ----------
 
-def parse_amount(value, field):
+def parse_amount(value, field, currency):
     """Like to_cents, but takes the separators and signs other tools print: 1,23,456.00 and (50.00)."""
     s = re.sub(r"\s", "", str(value or ""))
     if m := re.fullmatch(r"\((.+)\)", s):
         s = "-" + m[1]
-    if re.fullmatch(r"-?\d{1,3}(,\d{2,3})*,\d{3}(\.\d{1,2})?", s):
+    if re.fullmatch(r"-?\d{1,3}(,\d{2,3})*,\d{3}(\.\d{1,3})?", s):
         s = s.replace(",", "")
-    cents = books.to_cents(s, field)
-    return None if cents is None else Decimal(cents) / 100
+    cents = books.to_cents(s, field, currency)
+    return None if cents is None else Decimal(cents) / books.units(currency)
 
 
 def parse_day(value, field, order):
@@ -368,6 +368,7 @@ class Import:
 
     def __init__(self, conn, actor, kind=None, dates=None):
         self.conn, self.actor, self.kind, self.dates = conn, actor, kind, dates
+        self.base = (books.get_company(conn) or {}).get("base_currency")
         self.added = {"accounts": 0, "contacts": 0, "invoices": 0, "payments": 0}
         self.updated, self.problems, self.ignored = 0, [], []
 
@@ -420,7 +421,8 @@ class Import:
         doc = DOC_TYPES.get(squash(r.get("doc_type")))
         if not doc:
             raise ValueError(f"a {r['doc_type']} is not an invoice, bill or credit note")
-        total, left = (parse_amount(r.get(k), k) for k in ("total", "open"))
+        currency = books.to_currency(r.get("currency") or self.base)
+        total, left = (parse_amount(r.get(k), k, currency) for k in ("total", "open"))
         if left is not None and total is None:
             total = left
         if doc == "credit_note" and total is not None and total < 0:  # other tools print credits below zero, we do not
@@ -432,11 +434,11 @@ class Import:
         data = {k: r.get(k) for k in ("number", "original_number", "currency", "account", "place_of_supply", "tax_split",
                                       "reverse_charge", "tax_scenario", "notes")}
         data.update(kind=kind, party=party, doc_type=doc, total=total, lines=[
-            {**l, **{k: parse_amount(l[k], k) for k in ("unit_price", "amount")}} for l in lines])
+            {**l, **{k: parse_amount(l[k], k, currency) for k in ("unit_price", "amount")}} for l in lines])
         for k in ("issue_date", "due_date"):
             data[k] = parse_day(r.get(k), k, self.dates)
         for k in ("subtotal", "tax"):
-            data[k] = parse_amount(r.get(k), k)
+            data[k] = parse_amount(r.get(k), k, currency)
         inv = books.ingest(self.conn, data, self.actor)
         self.added["invoices"] += 1
         if left is not None and left < total:
@@ -545,7 +547,7 @@ class Import:
     def tally_bill(self, b):
         if not self.kind:
             raise ValueError("say --kind receivable (Bills Receivable) or --kind payable (Bills Payable)")
-        amount = parse_amount(b.get("BILLCL"), "BILLCL")
+        amount = parse_amount(b.get("BILLCL"), "BILLCL", self.base)
         if amount is None:
             raise ValueError("no closing balance (BILLCL)")
         owed = -amount if self.kind == "receivable" else amount  # Tally writes debits as negative

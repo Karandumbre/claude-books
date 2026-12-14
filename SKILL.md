@@ -163,7 +163,7 @@ Rules for extraction:
   `country` is a 2-letter code (NL, NO, DE, IN, GB, ...). Include them whenever the invoice shows them.
 - Dates are `YYYY-MM-DD`. Watch day/month order: use the invoice's country and other dates on it to decide,
   and note it if it is still ambiguous.
-- Amounts are plain decimal strings: `"1234.50"`. No currency symbols, no thousands separators,
+- Amounts are plain decimal strings: `"1234.50"`, or `"1234.567"` in a currency with three decimals (KWD, OMR, ...). No currency symbols, no thousands separators,
   and a dot for decimals (convert `1.234,50` to `"1234.50"`).
 - `currency` is a 3-letter ISO code (USD, EUR, GBP, INR, ...). If left out, the company's main currency is used.
 - Contacts are matched by tax ID, then by name. When the invoice has no tax ID, reuse the exact spelling of an
@@ -465,7 +465,8 @@ Read `reference/ledger.md` before drafting journal entries, adding accounts or r
 ## Answering questions
 
 Query the views, not the raw tables. Money columns end in `_cents` (integers): divide by 100
-when you show them, and always show the currency. Never add amounts in different currencies together.
+when you show them, but by **1000 for BHD, IQD, JOD, KWD, LYD, OMR and TND**, which have three decimals and are stored in
+thousandths. The same goes for every `_cents` number other commands print. Always show the currency. Never add amounts in different currencies together.
 Unless the user asks about drafts, filter on `status = 'approved'` and say that unreviewed invoices are
 not included (and how many there are).
 

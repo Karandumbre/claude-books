@@ -315,7 +315,7 @@ class IndiaTest(CountryTest):
         self.assertEqual([c["rule"] for c in books.get_invoice(self.conn, b2["id"])["checks"]], ["GSTR-2B", "wording"])
         filing[0]["tax"] = "10000.00"
         r = books.match_filings(self.conn, filing, "2026-11-01", "2026-11-30", "GSTR-2B")
-        self.assertIn("tax 10000 filed, 10800 on the bill", r["differs"][0]["differences"][0])
+        self.assertIn("tax 10000.00 filed, 10800.00 on the bill", r["differs"][0]["differences"][0])
         checks = books.get_invoice(self.conn, b1["id"])["checks"]
         self.assertEqual([c["result"] for c in checks if c["rule"] == "GSTR-2B"], ["warn"])  # replaced, not added
 
