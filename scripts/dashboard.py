@@ -18,6 +18,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 import books
 
 PAGE = Path(__file__).with_name("dashboard.html")
+# Invoice files come from outside. Only these open in the browser; HTML, XML and SVG can run scripts with the
+# dashboard's access, so anything else is downloaded.
+INLINE_TYPES = ("application/pdf", "text/plain", "image/png", "image/jpeg", "image/gif", "image/webp", "image/heic",
+                "image/tiff")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -26,13 +30,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, code, body, ctype="application/json; charset=utf-8"):
+    def send(self, code, body, ctype="application/json; charset=utf-8", download=False):
         if not isinstance(body, bytes):
             body = json.dumps(body, default=str).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")  # a script renamed to .txt stays text
+        if download:
+            self.send_header("Content-Disposition", "attachment")
         self.end_headers()
         self.wfile.write(body)
 
@@ -117,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_relative_to(root) or not target.is_file():
             return self.send(404, {"error": "file not found"})
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        self.send(200, target.read_bytes(), ctype)
+        self.send(200, target.read_bytes(), ctype, download=ctype not in INLINE_TYPES)
 
     def do_POST(self):
         # A JSON content type forces a CORS preflight, so other websites cannot post here.

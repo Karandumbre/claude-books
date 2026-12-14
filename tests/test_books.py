@@ -362,6 +362,20 @@ class BooksTest(unittest.TestCase):
             books.issue_invoice(self.conn, first["id"], "Priya")
         self.assertEqual(books.set_status(self.conn, first["id"], "rejected", "Priya")["status"], "rejected")
 
+    def test_issuing_at_the_same_moment_gives_different_numbers(self):
+        customer = {"id": self.customer()["id"]}
+        ids = [self.draft(customer=customer)["id"] for _ in range(8)]
+        start, numbers = threading.Barrier(len(ids)), []
+
+        def issue(inv_id):
+            with contextlib.closing(books.connect(self.db)) as conn:
+                start.wait()
+                numbers.append(books.issue_invoice(conn, inv_id, "Priya")["invoice"]["number"][-4:])
+        threads = [threading.Thread(target=issue, args=(i,)) for i in ids]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(sorted(numbers), [f"{n:04d}" for n in range(1, 9)])
+
     def test_number_already_used(self):
         books.issue_invoice(self.conn, self.draft()["id"], "Priya")
         books.set_company(self.conn, {"next_invoice_no": "1"}, "Karan")
@@ -637,6 +651,8 @@ class MigrationTest(unittest.TestCase):
             with contextlib.closing(books.connect(db)) as conn:
                 self.assertEqual([c["role"] for c in books.list_contacts(conn)], ["both", "customer", "vendor"])
                 self.assertEqual(len(books.list_invoices(conn)), 4)  # views rebuilt over migrated tables
+                plan = conn.execute("EXPLAIN QUERY PLAN SELECT * FROM line_items WHERE invoice_id = 1").fetchone()[3]
+                self.assertIn("idx_lines_invoice", plan)  # tax reports look lines up once per invoice
                 self.assertEqual(books.set_company(conn, {"legal_name": "X", "tax_regime": "GST regular"}, "K")["tax_regime"], "GST regular")
 
 
@@ -768,6 +784,16 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(self.req("/files/..%2Fbooks.db")[0], 404)
         self.assertEqual(self.req("/files/%2Fetc%2Fpasswd")[0], 404)
 
+    def test_files_that_can_run_scripts_are_downloaded(self):  # they would run with the dashboard's access
+        for name, download in (("a.pdf", False), ("a.PNG", False), ("a.txt", False), ("evil.xml", True),
+                               ("evil.html", True), ("evil.svg", True), ("evil.xhtml", True), ("evil", True)):
+            path = books.files_dir(self.db) / name
+            if not path.exists():
+                path.write_text("x")
+            with urllib.request.urlopen(f"{self.base}/files/{name}") as r:
+                self.assertEqual(r.headers["Content-Disposition"], "attachment" if download else None, name)
+                self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -848,6 +874,19 @@ class CreditNoteTest(unittest.TestCase):
         books.set_status(self.conn, self.inv["id"], "rejected", "Priya")
         with self.assertRaisesRegex(ValueError, "void"):
             books.issue_invoice(self.conn, cn["id"], "Priya")
+
+    def test_invoice_with_an_active_credit_note_cannot_be_voided(self):
+        cn = books.issue_invoice(self.conn, self.note()["id"], "Priya")["invoice"]
+        with self.assertRaisesRegex(ValueError, f"credit note {cn['number']} still counts"):
+            books.set_status(self.conn, self.inv["id"], "rejected", "Priya")
+        books.set_status(self.conn, cn["id"], "rejected", "Priya")
+        books.set_status(self.conn, self.inv["id"], "rejected", "Priya")
+        self.assertNotIn("4000", [r["code"] for r in books.account_balances(self.conn)])  # no sales left, none negative
+        vcn = books.ingest(self.conn, {**SAMPLE, "doc_type": "credit_note", "number": "CN-77",
+                                       "original_number": SAMPLE["number"]})
+        books.set_status(self.conn, self.bill["id"], "rejected", "Priya")
+        with self.assertRaisesRegex(ValueError, "is rejected"):  # the same, in the other order
+            books.set_status(self.conn, vcn["id"], "approved", "Priya")
 
     def test_vendor_credit_note_linked_unlinked_and_refunded(self):
         vcn = {**SAMPLE, "doc_type": "credit_note", "number": "CN-77", "original_number": SAMPLE["number"],

@@ -61,6 +61,7 @@ ORDER_KINDS = {"quote": {"role": "customer", "side": "receivable", "prefix": "Q-
                "purchase_order": {"role": "vendor", "side": "payable", "prefix": "PO-{year}-", "title": "Purchase order"}}
 ORDER_STATUSES = ("open", "sent", "accepted", "declined", "closed")
 PO_RULE = "purchase order"  # the check a bill gets from matching its purchase order; tax checks leave it alone
+FILING_MATCHED = "supplier filing matched"  # log entry naming the filing; write_checks reads it back
 DOC_TITLES = {"invoice": "Invoice", "credit_note": "Credit note", "debit_note": "Debit note"}
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
                   "country", "base_currency", "email", "tax_regime", "invoice_prefix", "next_invoice_no",
@@ -522,6 +523,15 @@ def set_status(conn, inv_id, status, actor):
         raise ValueError("an issued invoice can only be voided (rejected); its number stays used")
     if row["issue_state"] == "draft" and status == "approved":
         raise ValueError("drafts are approved by issuing them")
+    # A credit note counts in the reports on its own, so it must not outlive the invoice it lowers.
+    if status == "rejected" and old != status:
+        note = conn.execute("""SELECT number FROM invoices WHERE original_id = ? AND doc_type = 'credit_note'
+                               AND status = 'approved'""", (inv_id,)).fetchone()
+        if note:
+            raise ValueError(f"credit note {note['number']} still counts against it; reject or void that first")
+    if status == "approved" and row["doc_type"] == "credit_note" and row["original_id"] \
+            and get_row(conn, row["original_id"])["status"] == "rejected":
+        raise ValueError(f"the invoice it corrects ({row['original_number']}) is rejected")
     if old != status:
         with conn:
             conn.execute("UPDATE invoices SET status = ? WHERE id = ?", (status, inv_id))
@@ -864,7 +874,10 @@ def clean_checks(checks):
 
 
 def write_checks(conn, inv_id, rows, scenario):
-    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule <> ?", (inv_id, PO_RULE))
+    # Purchase order and supplier filing checks (named after the filing, see match_filings) are not tax checks: keep them.
+    conn.execute("""DELETE FROM invoice_checks WHERE invoice_id = ? AND rule <> ? AND rule NOT IN (
+                      SELECT json_extract(detail, '$.source') FROM audit_log WHERE action = ?)""",
+                 (inv_id, PO_RULE, FILING_MATCHED))
     conn.executemany("INSERT INTO invoice_checks(invoice_id, rule, result, detail, country) VALUES (?,?,?,?,?)",
                      [(inv_id, *r) for r in rows])
     if scenario is not None:
@@ -1010,9 +1023,8 @@ def create_draft(conn, data, actor="claude"):
                     "place_of_supply": original["place_of_supply"], "reverse_charge": original["reverse_charge"],
                     "tax_split": json.loads(original["tax_split"]) if original["tax_split"] else None,
                     "lines": [{"description": l["description"], "quantity": l["quantity"],
-                               "unit_price": Decimal(l["unit_price_cents"]) / 100 if l["unit_price_cents"] is not None
-                               else Decimal(l["amount_cents"]) / 100, "tax_rate": l["tax_rate"], "code": l["item_code"],
-                               "unit": l["unit"]} for l in get_invoice(conn, original["id"])["lines"]]
+                               "unit_price": Decimal(l["unit_price_cents"]) / 100, "tax_rate": l["tax_rate"],
+                               "code": l["item_code"], "unit": l["unit"]} for l in get_invoice(conn, original["id"])["lines"]]
                     if doc_type == "credit_note" else None} | {k: v for k, v in data.items() if v is not None}
         elif not any(e.startswith("original_id") for e in errors):
             errors.append("original_id: the id of the invoice this note corrects")
@@ -1081,24 +1093,25 @@ def issue_invoice(conn, inv_id, actor):
     actor = to_actor(actor)
     if actor.lower() == "claude":
         raise ValueError("only a person can issue an invoice")
-    row = get_row(conn, inv_id)
-    if row["issue_state"] != "draft" or row["status"] == "rejected":
-        raise ValueError("only an open draft can be issued")
-    if not conn.execute("SELECT 1 FROM line_items WHERE invoice_id = ?", (inv_id,)).fetchone():
-        raise ValueError("add at least one line first")
-    if row["original_id"] and get_row(conn, row["original_id"])["status"] != "approved":
-        raise ValueError("the invoice this note corrects is void")
-    company = get_company(conn)
-    today = datetime.date.today()
-    series = row["doc_type"]
-    number = invoice_prefix(company[f"{series}_prefix"], today) + str(company[f"next_{series}_no"]).zfill(4)
-    if conn.execute("SELECT 1 FROM invoices WHERE kind = 'receivable' AND number = ?", (number,)).fetchone():
-        raise ValueError(f"number {number} is already used; change the next {series.replace('_', ' ')} number in Settings")
-    terms = conn.execute("SELECT payment_terms_days FROM parties WHERE id = ?", (row["party_id"],)).fetchone()[0]
-    due = None if series == "credit_note" else row["due_date"] or (
-        str(today + datetime.timedelta(days=terms)) if terms is not None else None)
-    acct = None if series == "credit_note" else our_bank_account(conn, row["currency"])
     with conn:
+        conn.execute("BEGIN IMMEDIATE")  # lock before reading the next number, so no two invoices get the same one
+        row = get_row(conn, inv_id)
+        if row["issue_state"] != "draft" or row["status"] == "rejected":
+            raise ValueError("only an open draft can be issued")
+        if not conn.execute("SELECT 1 FROM line_items WHERE invoice_id = ?", (inv_id,)).fetchone():
+            raise ValueError("add at least one line first")
+        if row["original_id"] and get_row(conn, row["original_id"])["status"] != "approved":
+            raise ValueError("the invoice this note corrects is void")
+        company = get_company(conn)
+        today = datetime.date.today()
+        series = row["doc_type"]
+        number = invoice_prefix(company[f"{series}_prefix"], today) + str(company[f"next_{series}_no"]).zfill(4)
+        if conn.execute("SELECT 1 FROM invoices WHERE kind = 'receivable' AND number = ?", (number,)).fetchone():
+            raise ValueError(f"number {number} is already used; change the next {series.replace('_', ' ')} number in Settings")
+        terms = conn.execute("SELECT payment_terms_days FROM parties WHERE id = ?", (row["party_id"],)).fetchone()[0]
+        due = None if series == "credit_note" else row["due_date"] or (
+            str(today + datetime.timedelta(days=terms)) if terms is not None else None)
+        acct = None if series == "credit_note" else our_bank_account(conn, row["currency"])
         conn.execute("""UPDATE invoices SET number = ?, issue_date = ?, due_date = ?, issue_state = 'issued',
                           status = 'approved', pay_to_account_id = ? WHERE id = ?""",
                      (number, today.isoformat(), due, acct and acct["id"], inv_id))
@@ -1173,7 +1186,7 @@ def render_invoice(conn, inv_id):
         "".join(f"<tr><td>{e(name)} {part_rate:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>"
                 for name, part_rate, t in g[2]) if g[2] else
         f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
-        for rate, g in sorted(tax_by_rate(rows, split).items()) if rows)
+        for rate, g in sorted(tax_by_rate(rows, split).items()))
     if not rows or i["issue_state"] is None:  # invoices recorded from elsewhere: show the stored tax
         tax_html = f"<tr><td>Tax</td><td class=n>{money(i['tax_cents'])}</td></tr>"
     pay_html = (f"<p><strong>Payment</strong><br>{e(acct['account_holder'] or co.get('legal_name'))}<br>"
@@ -2186,8 +2199,8 @@ def match_filings(conn, data, start, end, source, actor="claude"):
             conn.execute("INSERT INTO invoice_checks(invoice_id, rule, result, detail) VALUES (?,?,?,?)",
                          (b["id"], source, result, detail))
         out["not_in_books"] = [f for k, f in filed.items() if k not in found]
-        log(conn, actor, None, "supplier filing matched", {"source": source, "from": start, "to": end,
-                                                          **{k: len(v) for k, v in out.items()}})
+        log(conn, actor, None, FILING_MATCHED, {"source": source, "from": start, "to": end,
+                                                **{k: len(v) for k, v in out.items()}})
     return {"source": source, "from": start, "to": end, **out}
 
 
@@ -2344,7 +2357,7 @@ def po_check(conn, inv_id):
             continue
         if l["unit_price_cents"] is not None and abs(l["unit_price_cents"] - o["unit_price_cents"]) > 0:
             issues.append(f"{l['description']}: unit price {money(l['unit_price_cents'])}, PO {money(o['unit_price_cents'])}")
-        if l["quantity"] is not None and o["quantity"] is not None and l["quantity"] > o["quantity"]:
+        if l["quantity"] is not None and l["quantity"] > o["quantity"]:
             issues.append(f"{l['description']}: quantity {l['quantity']:g}, PO ordered {o['quantity']:g}")
     billed = conn.execute("""SELECT COALESCE(SUM(CASE doc_type WHEN 'credit_note' THEN -total_cents ELSE total_cents END), 0)
                              FROM invoices WHERE order_id = ? AND kind = 'payable' AND status <> 'rejected'""",

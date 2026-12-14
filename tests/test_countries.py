@@ -295,6 +295,9 @@ class IndiaTest(CountryTest):
         self.assertEqual([b["invoice_id"] for b in r["not_filed"]], [b2["id"]])
         self.assertEqual([f["number"] for f in r["not_in_books"]], ["G-9"])
         self.assertIn("WARN GSTR-2B: not in the supplier's filing", books.get_row(self.conn, b2["id"])["flags"])
+        books.set_checks(self.conn, b2["id"], {"checks": [{"rule": "rate", "result": "pass"}]}, "claude")
+        books.set_checks(self.conn, b2["id"], {"checks": [{"rule": "wording", "result": "pass"}]}, "claude")
+        self.assertEqual([c["rule"] for c in books.get_invoice(self.conn, b2["id"])["checks"]], ["GSTR-2B", "wording"])
         filing[0]["tax"] = "10000.00"
         r = books.match_filings(self.conn, filing, "2026-11-01", "2026-11-30", "GSTR-2B")
         self.assertIn("tax 10000 filed, 10800 on the bill", r["differs"][0]["differences"][0])

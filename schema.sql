@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status, kind);
+CREATE INDEX IF NOT EXISTS idx_lines_invoice ON line_items(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_audit_invoice ON audit_log(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_bank_party ON bank_accounts(party_id);
