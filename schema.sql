@@ -38,7 +38,9 @@ CREATE TABLE IF NOT EXISTS parties (
   payment_terms_days INTEGER,
   currency           TEXT,
   notes              TEXT,
-  peppol_id          TEXT
+  peppol_id          TEXT,
+  phone              TEXT,  -- with the country code, +31..., as WhatsApp needs it
+  language           TEXT   -- prints their invoices in it; a key of scripts/languages.json, NULL = English
 );
 
 CREATE TABLE IF NOT EXISTS invoices (

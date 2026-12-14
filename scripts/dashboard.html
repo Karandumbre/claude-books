@@ -27,9 +27,9 @@
   .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; color: var(--mut); }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
-  th, td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: start; white-space: nowrap; }
   th { font-weight: 600; font-size: 12px; color: var(--mut); background: #fafaf7; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .num { text-align: end; font-variant-numeric: tabular-nums; }
   tbody tr.click { cursor: pointer; }
   tbody tr.click:hover, tbody tr.sel { background: var(--hover); }
   .link { border: 0; background: none; padding: 0; font: inherit; color: var(--acc); cursor: pointer; text-decoration: underline; }
@@ -84,6 +84,7 @@
     <button role="tab" data-tab="settings">Settings</button>
   </nav>
   <label class="who">Your name <input id="actor" autocomplete="name" placeholder="for the change log" size="14"></label>
+  <label class="who" style="margin-left:0"><span>Language</span> <select id="lang"></select></label>
 </header>
 <main id="main">
   <section id="view-wrap">
@@ -95,31 +96,62 @@
 </main>
 <div id="toast" role="status"></div>
 
-<script>
+<script type="module">
 const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ---------- languages (languages.json; a text without a translation stays English) ----------
+
+const languages = await fetch("/languages.json").then(r => r.json()).catch(() => ({}));
+const lang = languages[localStorage.lang] ? localStorage.lang : "en", words = Object.assign(Object.create(null), languages[lang]?.words);
+document.documentElement.lang = lang;
+document.documentElement.dir = languages[lang]?.dir || "ltr";
+// T translates one text and fills in {0}, {1}. Not for names, notes or anything else people typed.
+const T = (text, ...args) => (words[text] || text).replace(/\{(\d)\}/g, (all, n) => args[n] ?? all);
+const lookup = (all, before, text, after) => {
+  const key = text.replace(/\s+/g, " ").replace(/&amp;/g, "&");
+  if (words[key]) return before + esc(words[key]) + after;
+  const [, a, inner, b] = key.match(/^([^\p{L}]*)(.*?)([^\p{L}]*)$/u);  // "⚠ Text:" is found as "Text"
+  return words[inner] ? before + a + esc(words[inner]) + b + after : all;
+};
+const translate = html => html.replace(/(^|>)([^<>]+)(?=<|$)/g, (all, before, text) =>
+    text.trim() ? before + text.replace(/^(\s*)(.*?)(\s*)$/s, lookup) : all)
+  .replace(/((?:placeholder|aria-label)=")([^"]+)(")/g, lookup);
+// H tags the page templates. It translates their fixed text and never the ${values}, which hold people's data.
+const H = (parts, ...values) => parts.map((p, n) => (lang === "en" ? p : translate(p)) + (values[n] ?? "")).join("");
+if (lang !== "en") for (const e of [$("header"), $("#setup")]) e.innerHTML = translate(e.innerHTML);
+$("#lang").innerHTML = `<option value="en">English</option>` + languageOptions(lang);
+$("#lang").onchange = e => { localStorage.lang = e.target.value; location.reload(); };
+function languageOptions(value) {
+  return Object.entries(languages).map(([k, l]) => `<option value="${esc(k)}"${k === value ? " selected" : ""}>${esc(l.name)}</option>`).join("");
+}
+
 const state = { tab: localStorage.tab || "review", id: null, openOnly: true };
 const actorEl = $("#actor");
 actorEl.value = localStorage.actor || "";
 actorEl.addEventListener("change", () => localStorage.actor = actorEl.value.trim());
 
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const dec = c => c == null ? "" : (c / 100).toFixed(2);
 const money = (c, cur) => {
   if (c == null) return "";
   try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD" }).format(c / 100); }
   catch { return dec(c) + " " + esc(cur); }
 };
-const docType = i => ({credit_note: "Credit note", debit_note: "Debit note"})[i.doc_type]
-  || (i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill");
+const docType = i => T({credit_note: "Credit note", debit_note: "Debit note"}[i.doc_type]
+  || (i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill"));
+const flags = text => esc(String(text ?? "").split("; ").map(f => {
+  const m = f.match(/^(no tax rules saved for )([A-Z]{2})( yet, so tax was not checked)$/);
+  return m ? T(`${m[1]}{0}${m[3]}`, m[2]) : T(f);
+}).join("; "));
 const today = () => new Date().toLocaleDateString("en-CA");
 // Accounts an invoice or bank line can go to; control and bank accounts are posted automatically.
 const postable = () => (state.accounts || []).filter(a => !["1100", "1200", "2000", "2100"].includes(a.code) && !a.code.startsWith("BANK-"));
-const accountSelect = (name, value, blank) => `<select name="${name}"><option value="">${esc(blank)}</option>
-  ${postable().map(a => `<option value="${esc(a.code)}"${a.code === value ? " selected" : ""}>${esc(a.code)} ${esc(a.name)}</option>`).join("")}</select>`;
+const accountSelect = (name, value, blank) => H`<select name="${name}"><option value="">${esc(T(blank))}</option>
+  ${postable().map(a => H`<option value="${esc(a.code)}"${a.code === value ? " selected" : ""}>${esc(a.code)} ${esc(T(a.name))}</option>`).join("")}</select>`;
 
 function toast(msg, err) {
   const t = $("#toast");
-  t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block";
+  t.textContent = T(msg); t.className = err ? "err" : ""; t.style.display = "block";
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = "none", err ? 6000 : 2500);
 }
 
@@ -141,79 +173,79 @@ async function write(path, body, okMsg, show = renderDetail) {
 // ---------- list views ----------
 
 function statusPills(i) {
-  const p = [`<span class="pill ${i.status}">${i.status.replace("_", " ")}</span>`];
+  const p = [H`<span class="pill ${i.status}">${T(i.status.replace("_", " "))}</span>`];
   if (i.status === "approved") {
-    if (i.days_overdue > 0) p.push(`<span class="pill overdue">${i.days_overdue}d overdue</span>`);
-    else p.push(`<span class="pill ${i.payment_state}">${i.payment_state}</span>`);
+    if (i.days_overdue > 0) p.push(H`<span class="pill overdue">${T("{0}d overdue", i.days_overdue)}</span>`);
+    else p.push(H`<span class="pill ${i.payment_state}">${T(i.payment_state)}</span>`);
   }
   return p.join(" ");
 }
 
 function invoiceTable(rows) {
-  if (!rows.length) return `<div class="empty">Nothing here.</div>`;
-  return `<div class="table-wrap"><table><thead><tr>
+  if (!rows.length) return H`<div class="empty">Nothing here.</div>`;
+  return H`<div class="table-wrap"><table><thead><tr>
     <th>Number</th><th>Type</th><th>Party</th><th>Issued</th><th>Due</th>
     <th class="num">Total</th><th class="num">Balance</th><th>Status</th><th>Checks</th></tr></thead><tbody>
-    ${rows.map(i => `<tr class="click${i.id === state.id ? " sel" : ""}" data-id="${i.id}">
+    ${rows.map(i => H`<tr class="click${i.id === state.id ? " sel" : ""}" data-id="${i.id}">
       <td><button class="link" data-id="${i.id}">${esc(i.number)}</button></td>
       <td>${docType(i)}</td>
       <td>${esc(i.party)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
       <td class="num">${money(i.total_cents, i.currency)}</td>
       <td class="num">${money(i.balance_cents, i.currency)}</td>
       <td>${statusPills(i)}</td>
-      <td class="flag">${i.flags ? "⚠ " + esc(i.flags) : ""}</td></tr>`).join("")}
+      <td class="flag">${i.flags ? "⚠ " + flags(i.flags) : ""}</td></tr>`).join("")}
     </tbody></table></div>`;
 }
 
 const tabs = {
   async review() {
     const rows = await api("/api/invoices?status=needs_review");
-    return `<div class="bar">Extracted by Claude, waiting for a person to check against the original file.</div>` + invoiceTable(rows);
+    return H`<div class="bar">Extracted by Claude, waiting for a person to check against the original file.</div>` + invoiceTable(rows);
   },
   payable: () => kindView("payable", "Bills you owe (approved)."),
   async receivable() {
     const rows = await api("/api/recurring");
-    return await kindView("receivable", "Invoices customers owe you (approved).") + `<h2>Recurring invoices</h2>` +
-      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Customer</th><th>For</th><th class="num">Total</th><th>Every</th>
+    return await kindView("receivable", "Invoices customers owe you (approved).") + H`<h2>Recurring invoices</h2>` +
+      (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Customer</th><th>For</th><th class="num">Total</th><th>Every</th>
         <th>Next draft</th><th>Until</th><th>Status</th><th></th></tr></thead><tbody>
-        ${rows.map(r => `<tr><td><button class="link" data-contact="${r.party_id}">${esc(r.party)}</button></td>
+        ${rows.map(r => H`<tr><td><button class="link" data-contact="${r.party_id}">${esc(r.party)}</button></td>
           <td style="white-space:normal">${esc(r.draft.lines.map(l => l.description).join(", "))}</td>
-          <td class="num">${money(r.total_cents, r.currency)}</td><td>${esc(r.every)}</td>
-          <td>${r.state === "active" ? esc(r.next_date) + (r.next_date < today() ? ` <span class="flag">⚠ not drafted, ask Claude why</span>` : "") : ""}</td>
-          <td>${esc(r.until)}</td><td><span class="pill">${esc(r.state)}</span></td>
-          <td>${r.state === "ended" ? "" : `<button class="link" data-recurring="${r.id}/${r.paused ? "resume" : "pause"}">${r.paused ? "Resume" : "Pause"}</button>`}</td></tr>`).join("")}
+          <td class="num">${money(r.total_cents, r.currency)}</td><td>${esc(T(r.every))}</td>
+          <td>${r.state === "active" ? esc(r.next_date) + (r.next_date < today() ? H` <span class="flag">⚠ not drafted, ask Claude why</span>` : "") : ""}</td>
+          <td>${esc(r.until)}</td><td><span class="pill">${esc(T(r.state))}</span></td>
+          <td>${r.state === "ended" ? "" : H`<button class="link" data-recurring="${r.id}/${r.paused ? "resume" : "pause"}">${T(r.paused ? "Resume" : "Pause")}</button>`}</td></tr>`).join("")}
         </tbody></table></div><p class="bar">Each one becomes a draft in Review when its date comes and you open or reload this page. A person issues it.</p>`
-      : `<div class="empty">None yet. Ask Claude, for example: "invoice Blue Fern €500 rent on the 1st of every month".</div>`);
+      : H`<div class="empty">None yet. Ask Claude, for example: "invoice Blue Fern €500 rent on the 1st of every month".</div>`);
   },
   async all() { return invoiceTable(await api("/api/invoices")); },
   async bank() {
     const rows = await api(`/api/transactions${state.openOnly ? "" : "?all=1"}`);
-    return `<div class="bar">Lines from your bank statements. Ask Claude to import a statement; match each line to the invoice it pays.
+    return H`<div class="bar">Lines from your bank statements. Ask Claude to import a statement; match each line to the invoice it pays.
       <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px;margin-left:auto">
       <input type="checkbox" id="open-only" ${state.openOnly ? "checked" : ""}> Unmatched only</label></div>` +
-      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Account</th><th>Counterparty</th>
+      (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Date</th><th>Account</th><th>Counterparty</th>
         <th>Description</th><th class="num">Amount</th><th>Status</th></tr></thead><tbody>
-        ${rows.map(t => `<tr class="click${t.id === state.txn ? " sel" : ""}" data-txn="${t.id}">
+        ${rows.map(t => H`<tr class="click${t.id === state.txn ? " sel" : ""}" data-txn="${t.id}">
           <td><button class="link" data-txn="${t.id}">${esc(t.booked_on)}</button></td>
           <td class="num-id">…${esc(String(t.account).slice(-4))}</td><td>${esc(t.counterparty)}</td>
           <td style="white-space:normal">${esc([t.description, t.reference].filter(Boolean).join(" · "))}</td>
           <td class="num">${money(t.amount_cents, t.currency)}</td><td>${txnPill(t)}</td></tr>`).join("")}</tbody></table></div>`
-      : `<div class="empty">${state.openOnly ? "Every imported line is matched or ignored." : "No statements imported yet."}</div>`);
+      : H`<div class="empty">${T(state.openOnly ? "Every imported line is matched or ignored." : "No statements imported yet.")}</div>`);
   },
   async reports() {
     const s = await api("/api/summary");
-    const agingRows = s.aging.map(a => `<tr><td>${a.kind === "payable" ? "Payables" : "Receivables"}</td><td>${esc(a.currency)}</td>
-      ${["current", "d1_30", "d31_60", "d61_90", "d90_plus", "open"].map(k => `<td class="num">${money(a[k + "_cents"], a.currency)}</td>`).join("")}
+    const agingRows = s.aging.map(a => H`<tr><td>${T(a.kind === "payable" ? "Payables" : "Receivables")}</td><td>${esc(a.currency)}</td>
+      ${["current", "d1_30", "d31_60", "d61_90", "d90_plus", "open"].map(k => H`<td class="num">${money(a[k + "_cents"], a.currency)}</td>`).join("")}
       <td class="num">${a.open_invoices}</td></tr>`).join("");
-    const monthTable = (rows, key, label) => rows.length ? `<div class="table-wrap"><table><thead><tr><th>Month</th><th>Type</th><th>Currency</th>
-      ${key === "billed_cents" ? "<th class=num>Invoices</th>" : ""}<th class="num">${label}</th></tr></thead><tbody>
-      ${rows.map(r => `<tr><td>${esc(r.month)}</td><td>${r.kind === "payable" ? (key === "paid_cents" ? "Paid out" : "Bills") : (key === "paid_cents" ? "Received" : "Invoiced")}</td>
-        <td>${esc(r.currency)}</td>${key === "billed_cents" ? `<td class="num">${r.invoices}</td>` : ""}
-        <td class="num">${money(r[key], r.currency)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">No approved data yet.</div>`;
-    return `<h2>Aging of open balances</h2>
-      ${agingRows ? `<div class="table-wrap"><table><thead><tr><th></th><th>Currency</th><th class="num">Not yet due</th><th class="num">1–30 days</th>
+    const monthTable = (rows, key, label) => rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Month</th><th>Type</th><th>Currency</th>
+      ${key === "billed_cents" ? H`<th class=num>Invoices</th>` : ""}<th class="num">${T(label)}</th></tr></thead><tbody>
+      ${rows.map(r => H`<tr><td>${esc(r.month)}</td><td>${T(r.kind === "payable" ? (key === "paid_cents" ? "Paid out" : "Bills") : (key === "paid_cents" ? "Received" : "Invoiced"))}</td>
+        <td>${esc(r.currency)}</td>${key === "billed_cents" ? H`<td class="num">${r.invoices}</td>` : ""}
+        <td class="num">${money(r[key], r.currency)}</td></tr>`).join("")}</tbody></table></div>` : H`<div class="empty">No approved data yet.</div>`;
+    return H`<h2>Aging of open balances</h2>
+      ${agingRows ? H`<div class="table-wrap"><table><thead><tr><th></th><th>Currency</th><th class="num">Not yet due</th><th class="num">1–30 days</th>
         <th class="num">31–60</th><th class="num">61–90</th><th class="num">90+</th><th class="num">Total open</th><th class="num">Invoices</th></tr></thead>
-        <tbody>${agingRows}</tbody></table></div>` : `<div class="empty">No open approved invoices.</div>`}
+        <tbody>${agingRows}</tbody></table></div>` : H`<div class="empty">No open approved invoices.</div>`}
       <h2>Cash moved by month</h2>${monthTable(s.monthly_cash, "paid_cents", "Amount")}
       <h2>Invoiced by month</h2>${monthTable(s.monthly_billed, "billed_cents", "Total")}
       <p class="bar">Only approved invoices count in reports.</p>`;
@@ -223,35 +255,35 @@ const tabs = {
     const [journals, accounts, pl, bs, tb] = await Promise.all([api("/api/journals"), api("/api/accounts"),
       api(`/api/reports/pl?from=${p.from}&to=${p.to}`), api(`/api/reports/bs?to=${p.to}`), api(`/api/reports/trial?to=${p.to}`)]);
     state.accounts = accounts;
-    const acctLink = code => code ? `<button class="link" data-account="${esc(code)}">${esc(code)}</button>` : "";
-    const rowsOf = (rows, cur) => rows.map(r => `<tr><td>${acctLink(r.code)}</td><td>${esc(r.name)}</td>
+    const acctLink = code => code ? H`<button class="link" data-account="${esc(code)}">${esc(code)}</button>` : "";
+    const rowsOf = (rows, cur) => rows.map(r => H`<tr><td>${acctLink(r.code)}</td><td>${esc(T(r.name))}</td>
       <td class="num">${money(r.balance_cents, cur)}</td></tr>`).join("");
-    const total = (label, cents, cur) => `<tr><td></td><td><strong>${label}</strong></td><td class="num"><strong>${money(cents, cur)}</strong></td></tr>`;
-    const head = t => `<tr><th colspan="3">${t}</th></tr>`;
-    const table = body => `<div class="table-wrap" style="margin-bottom:12px"><table><tbody>${body}</tbody></table></div>`;
+    const total = (label, cents, cur) => H`<tr><td></td><td><strong>${T(label)}</strong></td><td class="num"><strong>${money(cents, cur)}</strong></td></tr>`;
+    const head = t => H`<tr><th colspan="3">${T(t)}</th></tr>`;
+    const table = body => H`<div class="table-wrap" style="margin-bottom:12px"><table><tbody>${body}</tbody></table></div>`;
     const plHtml = Object.entries(pl.currencies).map(([cur, c]) => table(
-      head(`Income · ${esc(cur)}`) + rowsOf(c.income, cur) + total("Total income", c.income_cents, cur) +
+      head(`${T("Income")} · ${esc(cur)}`) + rowsOf(c.income, cur) + total("Total income", c.income_cents, cur) +
       head("Expenses") + rowsOf(c.expense, cur) + total("Total expenses", c.expense_cents, cur) +
-      total(c.profit_cents >= 0 ? "Profit" : "Loss", c.profit_cents, cur))).join("") || `<div class="empty">Nothing in this period.</div>`;
+      total(c.profit_cents >= 0 ? "Profit" : "Loss", c.profit_cents, cur))).join("") || H`<div class="empty">Nothing in this period.</div>`;
     const bsHtml = Object.entries(bs.currencies).map(([cur, c]) => (c.balanced ? "" :
-      `<div class="flags">⚠ ${esc(cur)} does not balance. Please report this as a bug.</div>`) + table(
-      head(`Assets · ${esc(cur)}`) + rowsOf(c.asset, cur) + total("Total assets", c.asset_cents, cur) +
+      H`<div class="flags">⚠ ${T("{0} does not balance. Please report this as a bug.", esc(cur))}</div>`) + table(
+      head(`${T("Assets")} · ${esc(cur)}`) + rowsOf(c.asset, cur) + total("Total assets", c.asset_cents, cur) +
       head("Liabilities") + rowsOf(c.liability, cur) + total("Total liabilities", c.liability_cents, cur) +
       head("Equity") + rowsOf(c.equity, cur) + total("Total liabilities and equity", c.liability_cents + c.equity_cents, cur))).join("")
-      || `<div class="empty">No approved entries yet.</div>`;
+      || H`<div class="empty">No approved entries yet.</div>`;
     const tbHtml = Object.entries(tb.currencies).map(([cur, c]) => table(
-      `<tr><th>Account</th><th></th><th class="num">Debit</th><th class="num">Credit</th></tr>` +
-      c.accounts.map(r => `<tr><td>${acctLink(r.code)}</td><td>${esc(r.name)}</td><td class="num">${r.debit_cents ? money(r.debit_cents, cur) : ""}</td>
+      H`<tr><th>Account</th><th></th><th class="num">Debit</th><th class="num">Credit</th></tr>` +
+      c.accounts.map(r => H`<tr><td>${acctLink(r.code)}</td><td>${esc(T(r.name))}</td><td class="num">${r.debit_cents ? money(r.debit_cents, cur) : ""}</td>
         <td class="num">${r.credit_cents ? money(r.credit_cents, cur) : ""}</td></tr>`).join("") +
-      `<tr><td></td><td><strong>Total ${esc(cur)}</strong></td><td class="num"><strong>${money(c.debit_cents, cur)}</strong></td>
+      H`<tr><td></td><td><strong>Total ${esc(cur)}</strong></td><td class="num"><strong>${money(c.debit_cents, cur)}</strong></td>
         <td class="num"><strong>${money(c.credit_cents, cur)}</strong></td></tr>`)).join("");
-    return `<div class="bar">Double-entry books, worked out from approved invoices, payments, bank lines and approved journal entries.
+    return H`<div class="bar">Double-entry books, worked out from approved invoices, payments, bank lines and approved journal entries.
       Each currency is reported on its own.</div>
-      ${journals.length ? `<h2>Journal entries to approve</h2>${journals.map(j => `<div class="bank">
+      ${journals.length ? H`<h2>Journal entries to approve</h2>${journals.map(j => H`<div class="bank">
         <div style="display:flex;justify-content:space-between;gap:8px"><strong>${esc(j.entry_date)} · ${esc(j.memo)}</strong>
-          <span class="bar" style="margin:0">drafted by ${esc(j.created_by)}</span></div>
+          <span class="bar" style="margin:0">${T("drafted by {0}", esc(j.created_by))}</span></div>
         <div class="table-wrap"><table><thead><tr><th>Account</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>
-        ${j.lines.map(l => `<tr><td>${esc(l.account_code)} ${esc(l.account_name)}${l.memo ? ` · ${esc(l.memo)}` : ""}</td>
+        ${j.lines.map(l => H`<tr><td>${esc(l.account_code)} ${esc(l.account_name)}${l.memo ? ` · ${esc(l.memo)}` : ""}</td>
           <td class="num">${l.amount_cents > 0 ? money(l.amount_cents, l.currency) : ""}</td>
           <td class="num">${l.amount_cents < 0 ? money(-l.amount_cents, l.currency) : ""}</td></tr>`).join("")}</tbody></table></div>
         <div class="actions"><button class="btn primary" data-journal="${j.id}" data-jstatus="approved">Approve</button>
@@ -261,51 +293,51 @@ const tabs = {
         <label>To<input type="date" name="to" value="${esc(p.to)}" required></label>
         <button class="btn" type="submit" style="align-self:end">Show</button>
         <a class="btn" style="align-self:end" href="/export.zip?from=${esc(p.from)}&amp;to=${esc(p.to)}" download="books-${esc(p.from)}-to-${esc(p.to)}.zip">Export for accountant</a></form>
-      <h2>Profit and loss · ${esc(p.from)} to ${esc(p.to)}</h2>${plHtml}
+      <h2>Profit and loss · ${esc(p.from)} – ${esc(p.to)}</h2>${plHtml}
       <h2>Balance sheet · ${esc(p.to)}</h2>${bsHtml}
-      <details><summary>Trial balance · ${esc(p.to)}</summary>${tbHtml || `<div class="empty">No approved entries yet.</div>`}</details>
+      <details><summary>Trial balance · ${esc(p.to)}</summary>${tbHtml || H`<div class="empty">No approved entries yet.</div>`}</details>
       <h2>Chart of accounts</h2>
       <div class="table-wrap"><table><thead><tr><th>Code</th><th>Name</th><th>Type</th><th class="num">Entries</th></tr></thead><tbody>
-        ${accounts.map(a => `<tr><td>${acctLink(a.code)}</td><td>${esc(a.name)}</td><td>${esc(a.type)}${a.system ? " · system" : ""}</td>
+        ${accounts.map(a => H`<tr><td>${acctLink(a.code)}</td><td>${esc(T(a.name))}</td><td>${T(a.type)}${a.system ? " · " + T("system") : ""}</td>
           <td class="num">${a.entries}</td></tr>`).join("")}</tbody></table></div>
       <form class="grid panel" id="account-form" style="margin-top:12px">
         <label>Code (new, or existing to rename)<input name="code" required></label>
-        <label>Type<select name="type">${["asset", "liability", "equity", "income", "expense"].map(t => `<option>${t}</option>`).join("")}</select></label>
+        <label>Type<select name="type">${["asset", "liability", "equity", "income", "expense"].map(t => `<option value="${t}">${T(t)}</option>`).join("")}</select></label>
         <label class="wide">Name<input name="name" required></label>
         <div class="actions wide"><button class="btn" type="submit">Save account</button></div></form>`;
   },
   async orders() {
     const rows = await api("/api/orders");
-    return `<div class="bar">Quotes you send and purchase orders you place. Claude drafts them; nothing is owed until an invoice or bill.</div>` +
-      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Number</th><th>Type</th><th>Party</th><th>Date</th>
+    return H`<div class="bar">Quotes you send and purchase orders you place. Claude drafts them; nothing is owed until an invoice or bill.</div>` +
+      (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Number</th><th>Type</th><th>Party</th><th>Date</th>
         <th>Valid until / deliver by</th><th class="num">Total</th><th>Status</th><th class="num">Invoices / bills</th></tr></thead><tbody>
-        ${rows.map(o => `<tr class="click${o.id === state.order ? " sel" : ""}" data-order="${o.id}">
+        ${rows.map(o => H`<tr class="click${o.id === state.order ? " sel" : ""}" data-order="${o.id}">
           <td><button class="link" data-order="${o.id}">${esc(o.number)}</button></td>
-          <td>${o.kind === "quote" ? "Quote" : "Purchase order"}</td><td>${esc(o.party)}</td><td>${esc(o.issue_date)}</td>
+          <td>${T(o.kind === "quote" ? "Quote" : "Purchase order")}</td><td>${esc(o.party)}</td><td>${esc(o.issue_date)}</td>
           <td>${esc(o.valid_until)}</td><td class="num">${money(o.total_cents, o.currency)}</td>
-          <td><span class="pill ${o.status}">${esc(o.status)}</span></td><td class="num">${o.invoices}</td></tr>`).join("")}</tbody></table></div>`
-      : `<div class="empty">No quotes or purchase orders yet. Ask Claude to draft one.</div>`);
+          <td><span class="pill ${o.status}">${T(o.status)}</span></td><td class="num">${o.invoices}</td></tr>`).join("")}</tbody></table></div>`
+      : H`<div class="empty">No quotes or purchase orders yet. Ask Claude to draft one.</div>`);
   },
   async contacts() {
     const rows = await api("/api/contacts");
-    return `<div class="bar">Customers and vendors. Claude adds them from invoices; you can add or correct them here.
+    return H`<div class="bar">Customers and vendors. Claude adds them from invoices; you can add or correct them here.
       <button class="btn" id="new-contact" style="margin-left:auto">Add contact</button></div>` +
-      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Tax ID</th><th>Country</th>
+      (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Tax ID</th><th>Country</th>
         <th class="num">Payment terms</th><th class="num">Invoices</th></tr></thead><tbody>
-        ${rows.map(c => `<tr class="click${c.id === state.contact ? " sel" : ""}" data-contact="${c.id}">
-          <td><button class="link" data-contact="${c.id}">${esc(c.name)}</button></td><td>${esc(c.role)}</td>
+        ${rows.map(c => H`<tr class="click${c.id === state.contact ? " sel" : ""}" data-contact="${c.id}">
+          <td><button class="link" data-contact="${c.id}">${esc(c.name)}</button></td><td>${T(c.role)}</td>
           <td>${esc(c.tax_id)}</td><td>${esc(c.country)}</td>
-          <td class="num">${c.payment_terms_days != null ? c.payment_terms_days + " days" : ""}</td>
+          <td class="num">${c.payment_terms_days != null ? T("{0} days", c.payment_terms_days) : ""}</td>
           <td class="num">${c.invoices}</td></tr>`).join("")}</tbody></table></div>`
-      : `<div class="empty">No contacts yet.</div>`);
+      : H`<div class="empty">No contacts yet.</div>`);
   },
   async settings() {
     const c = (await api("/api/company")) || {};
     const accounts = c.legal_name ? await api("/api/bank-accounts") : [];
     const rules = await api("/api/rules");
     const f = (name, label, type = "text", cls = "") =>
-      `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
-    return `<div class="panel"><h2>Your company</h2>
+      H`<label class="${cls}">${T(label)}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
+    return H`<div class="panel"><h2>Your company</h2>
       <p class="bar">Claude compares each invoice's seller and buyer with these details to decide whether it is a bill you owe
         (payable) or an invoice you sent (receivable). The tax ID is the most reliable match.</p>
       <form class="grid" id="company">
@@ -325,8 +357,8 @@ const tabs = {
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
       ${c.legal_name ? bankSection(accounts, null) : ""}</div>
-      ${c.legal_name ? `<div class="panel" style="margin-top:16px"><h2>Lock past periods</h2>
-        <p class="bar" style="display:block">${c.locked_until ? `<strong>Locked up to and including ${esc(c.locked_until)}.</strong>` : "Nothing is locked."}
+      ${c.legal_name ? H`<div class="panel" style="margin-top:16px"><h2>Lock past periods</h2>
+        <p class="bar" style="display:block">${c.locked_until ? H`<strong>${T("Locked up to and including {0}.", esc(c.locked_until))}</strong>` : T("Nothing is locked.")}
           After a tax return is filed, lock its period: approved invoices, payments, bank lines and journal entries dated
           in it can then not change.</p>
         <form class="grid" id="lock">
@@ -337,17 +369,17 @@ const tabs = {
   },
   async activity() {
     const rows = await api("/api/activity");
-    if (!rows.length) return `<div class="empty">No activity yet.</div>`;
-    return `<div class="table-wrap"><table><thead><tr><th>When (UTC)</th><th>Who</th><th>Action</th><th>Invoice</th><th>Detail</th></tr></thead><tbody>
-      ${rows.map(a => `<tr${a.invoice_id ? ` class="click" data-id="${a.invoice_id}"` : ""}><td>${esc(a.at)}</td><td>${esc(a.actor)}</td>
-        <td>${esc(a.action)}</td><td>${a.invoice_id ? `<button class="link" data-id="${a.invoice_id}">${esc(a.number)}</button>` : ""}</td>
+    if (!rows.length) return H`<div class="empty">No activity yet.</div>`;
+    return H`<div class="table-wrap"><table><thead><tr><th>When (UTC)</th><th>Who</th><th>Action</th><th>Invoice</th><th>Detail</th></tr></thead><tbody>
+      ${rows.map(a => H`<tr${a.invoice_id ? ` class="click" data-id="${a.invoice_id}"` : ""}><td>${esc(a.at)}</td><td>${esc(a.actor)}</td>
+        <td>${esc(a.action)}</td><td>${a.invoice_id ? H`<button class="link" data-id="${a.invoice_id}">${esc(a.number)}</button>` : ""}</td>
         <td style="white-space:normal"><code>${esc(a.detail)}</code></td></tr>`).join("")}</tbody></table></div>`;
   },
 };
 
 async function kindView(kind, note) {
   const rows = await api(`/api/invoices?status=approved&kind=${kind}${state.openOnly ? "&open=1" : ""}`);
-  return `<div class="bar">${note}${kind === "receivable" ? ` <button class="btn primary" id="new-invoice">New invoice</button>` : ""} <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px">
+  return H`<div class="bar">${T(note)}${kind === "receivable" ? H` <button class="btn primary" id="new-invoice">New invoice</button>` : ""} <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px">
     <input type="checkbox" id="open-only" ${state.openOnly ? "checked" : ""}> Unpaid only</label></div>` + invoiceTable(rows);
 }
 
@@ -363,7 +395,7 @@ async function render() {
     const b = $("#bank-count"); b.textContent = open.length; b.hidden = !open.length;
     const js = await api("/api/journals");
     const jc = $("#journal-count"); jc.textContent = js.length; jc.hidden = !js.length;
-  } catch (e) { $("#view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  } catch (e) { $("#view").innerHTML = H`<div class="empty">${esc(e.message)}</div>`; }
 }
 
 // ---------- detail panel ----------
@@ -379,24 +411,22 @@ function renderDetail(d) {
   const i = d.invoice, aside = $("#detail");
   state.contact = state.txn = state.order = null; showPanel();
   const field = (name, label, value, type = "text", cls = "") =>
-    `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
-  aside.innerHTML = `
+    H`<label class="${cls}">${T(label)}<input name="${name}" type="${type}" value="${esc(value)}"${type === "number" ? ' step="0.01"' : ""}></label>`;
+  aside.innerHTML = H`
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-      <div><strong>${docType(i)} ${i.kind === "payable" ? "from" : "to"} ${esc(i.party)}</strong><br>
+      <div><strong>${T(i.kind === "payable" ? "{0} from {1}" : "{0} to {1}", docType(i), esc(i.party))}</strong><br>
         <span class="bar" style="margin:0">#${esc(i.number)} · ${statusPills(i)}</span></div>
       <button class="btn" id="close" aria-label="Close details">✕</button>
     </div>
-    ${i.source_file ? `<p><a href="/files/${encodeURIComponent(i.source_file)}" target="_blank" rel="noopener">Open original file (${esc(i.source_file)})</a></p>` : `<p class="bar">No original file attached.</p>`}
-    ${i.flags ? `<div class="flags">⚠ ${esc(i.flags)}</div>` : ""}
-    ${d.original ? `<p>Corrects <button class="link" data-id="${d.original.id}">${esc(d.original.number)}</button> of ${esc(d.original.issue_date)}</p>` : ""}
-    ${d.notes_against.length ? `<p>${d.notes_against.map(n => `${docType(n)} <button class="link" data-id="${n.id}">${esc(n.number)}</button>
-      ${money(n.total_cents, i.currency)}${n.status === "approved" ? "" : ` (${esc(n.status.replace("_", " "))})`}`).join("<br>")}</p>` : ""}
-    ${d.pay_to ? `<h2 style="margin-top:4px">${i.kind === "payable" ? "Pay to" : "Your account on this invoice"}</h2>
+    ${i.source_file ? H`<p><a href="/files/${encodeURIComponent(i.source_file)}" target="_blank" rel="noopener">${T("Open original file")} (${esc(i.source_file)})</a></p>` : H`<p class="bar">No original file attached.</p>`}
+    ${i.flags ? H`<div class="flags">⚠ ${flags(i.flags)}</div>` : ""}
+    ${d.original ? H`<p>Corrects <button class="link" data-id="${d.original.id}">${esc(d.original.number)}</button> · ${esc(d.original.issue_date)}</p>` : ""}
+    ${d.notes_against.length ? H`<p>${d.notes_against.map(n => H`${docType(n)} <button class="link" data-id="${n.id}">${esc(n.number)}</button>
+      ${money(n.total_cents, i.currency)}${n.status === "approved" ? "" : ` (${T(n.status.replace("_", " "))})`}`).join("<br>")}</p>` : ""}
+    ${d.pay_to ? H`<h2 style="margin-top:4px">${T(i.kind === "payable" ? "Pay to" : "Your account on this invoice")}</h2>
       ${bankCard(d.pay_to, false)}
-      ${d.pay_to.status !== "verified" ? `<p class="bar" style="display:block">Verify it from
-        ${i.kind === "payable" ? `the <button class="link" data-contact="${i.party_id}">${esc(i.party)}</button> contact`
-          : `<button class="link" data-goto="settings">Settings</button>`}.</p>` : ""}` : ""}
-    ${i.issue_state ? ownInvoiceHtml(d) : `
+      ${d.pay_to.status !== "verified" ? H`<p class="bar" style="display:block">Not verified. Check it here: ${i.kind === "payable" ? `<button class="link" data-contact="${i.party_id}">${esc(i.party)}</button>` : H`<button class="link" data-goto="settings">Settings</button>`}</p>` : ""}` : ""}
+    ${i.issue_state ? ownInvoiceHtml(d) : H`
     <form class="grid" id="edit">
       <label>Type<select name="kind">
         <option value="payable"${i.kind === "payable" ? " selected" : ""}>Payable (bill)</option>
@@ -417,9 +447,9 @@ function renderDetail(d) {
       <div class="actions wide"><button class="btn" type="submit">Save changes</button></div>
     </form>
     <div class="actions">
-      ${i.status !== "approved" ? `<button class="btn primary" data-status="approved">Approve</button>` : ""}
-      ${i.status !== "rejected" ? `<button class="btn danger" data-status="rejected">Reject</button>` : ""}
-      ${i.status !== "needs_review" ? `<button class="btn" data-status="needs_review">Back to review</button>` : ""}
+      ${i.status !== "approved" ? H`<button class="btn primary" data-status="approved">Approve</button>` : ""}
+      ${i.status !== "rejected" ? H`<button class="btn danger" data-status="rejected">Reject</button>` : ""}
+      ${i.status !== "needs_review" ? H`<button class="btn" data-status="needs_review">Back to review</button>` : ""}
     </div>`}
 
     ${reminderSection(d)}
@@ -428,9 +458,9 @@ function renderDetail(d) {
 
     ${i.issue_state === "draft" ? "" : linesTable(d)}
 
-    ${i.issue_state === "draft" ? "" : `    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
-    ${d.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th class="num">Amount</th><th>Method</th><th>Ref</th><th></th></tr></thead><tbody>
-      ${d.payments.map(p => `<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}</td><td>${esc(p.method)}</td>
+    ${i.issue_state === "draft" ? "" : H`    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
+    ${d.payments.length ? H`<div class="table-wrap"><table><thead><tr><th>Date</th><th class="num">Amount</th><th>Method</th><th>Ref</th><th></th></tr></thead><tbody>
+      ${d.payments.map(p => H`<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}</td><td>${esc(p.method)}</td>
         <td>${esc(p.reference)}</td><td><button class="link" data-del-payment="${p.id}" aria-label="Remove payment of ${dec(p.amount_cents)}">remove</button></td></tr>`).join("")}
       </tbody></table></div>` : ""}
     <form class="grid" id="pay" style="margin-top:8px">
@@ -442,8 +472,8 @@ function renderDetail(d) {
     </form>`}
 
     <h2>History</h2>
-    <ul class="history">${d.history.map(h => `<li>${esc(h.at)} · <strong>${esc(h.actor)}</strong> ${esc(h.action)}
-      ${h.detail ? `<br><code>${esc(h.detail)}</code>` : ""}</li>`).join("")}</ul>`;
+    <ul class="history">${d.history.map(h => H`<li>${esc(h.at)} · <strong>${esc(h.actor)}</strong> ${esc(h.action)}
+      ${h.detail ? H`<br><code>${esc(h.detail)}</code>` : ""}</li>`).join("")}</ul>`;
 
   $("#close").onclick = closePanel;
   bindDraft(aside, i.id);
@@ -470,7 +500,7 @@ function renderDetail(d) {
   aside.querySelectorAll("[data-status]").forEach(b => b.onclick = () =>
     write(`/api/invoices/${i.id}/status`, { status: b.dataset.status }, "Status changed"));
   aside.querySelectorAll("[data-del-payment]").forEach(b => b.onclick = () => {
-    if (confirm("Remove this payment? It stays in the history log."))
+    if (confirm(T("Remove this payment? It stays in the history log.")))
       write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Payment removed");
   });
 }
@@ -478,8 +508,8 @@ function renderDetail(d) {
 function reminderSection(d) {
   const r = d.reminder;
   if (!r) return "";
-  return `<h2>Payment reminder</h2>
-    ${r.last_sent ? `<p class="bar">Last sent to ${esc(r.last_sent.to)} on ${esc(r.last_sent.at)} (UTC).</p>` : ""}
+  return H`<h2>Payment reminder</h2>
+    ${r.last_sent ? H`<p class="bar">${T("Last sent to {0} on {1} (UTC).", esc(r.last_sent.to), esc(r.last_sent.at))}</p>` : ""}
     <details><summary style="cursor:pointer">Read the reminder</summary><p style="white-space:pre-wrap">${esc(r.body)}</p></details>
     <div class="actions"><a class="btn" href="${esc(`mailto:${encodeURIComponent(r.to || "")}?subject=${encodeURIComponent(r.subject)}&body=${encodeURIComponent(r.body)}`)}">Email reminder…</a></div>
     <form class="grid" id="reminded" style="margin-top:8px">
@@ -493,20 +523,20 @@ function reminderSection(d) {
 const safeUrl = u => /^https?:\/\//.test(u) ? esc(u) : "";
 
 function rulesSection(rules, home) {
-  const show = v => Array.isArray(v) ? `<ul>${v.map(x => `<li>${show(x)}</li>`).join("")}</ul>`
+  const show = v => Array.isArray(v) ? H`<ul>${v.map(x => H`<li>${show(x)}</li>`).join("")}</ul>`
     : v && typeof v === "object" ? Object.entries(v).map(([k, x]) => `${esc(k.replace(/_/g, " "))}: ${show(x)}`).join(" · ")
     : esc(v);
-  return `<h2>Tax rules</h2>
+  return H`<h2>Tax rules</h2>
     <p class="bar" style="display:block">Claude works these out from your country and tax situation, re-checks them yearly
       or when an invoice does not fit, and checks every invoice against them. They are not tax advice.</p>
-    ${home && !rules.some(r => r.country === home) ? `<div class="flags">No rules for ${esc(home)} yet. Ask Claude to set up the tax rules.</div>` : ""}
-    ${rules.map(r => `<details style="margin-bottom:8px"><summary style="cursor:pointer">
-        <strong>${esc(r.country)}</strong> · ${esc(r.rules.tax_name)} · checked ${esc(r.checked_on)} by ${esc(r.updated_by)}</summary>
+    ${home && !rules.some(r => r.country === home) ? H`<div class="flags">${T("No rules for {0} yet. Ask Claude to set up the tax rules.", esc(home))}</div>` : ""}
+    ${rules.map(r => H`<details style="margin-bottom:8px"><summary style="cursor:pointer">
+        <strong>${esc(r.country)}</strong> · ${esc(r.rules.tax_name)} · ${T("checked {0} by {1}", esc(r.checked_on), esc(r.updated_by))}</summary>
       <div style="font-size:13px;margin-top:6px">
         ${Object.entries(r.rules).filter(([k]) => !["country", "sources", "tax_name"].includes(k))
-          .map(([k, v]) => `<p style="margin:6px 0"><strong>${esc(k.replace(/_/g, " "))}</strong>: ${show(v)}</p>`).join("")}
-        ${(r.rules.sources || []).length ? `<p><strong>sources</strong>: ${r.rules.sources.map(u => safeUrl(u)
-          ? `<a href="${safeUrl(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>` : "").join(" · ")}</p>` : ""}
+          .map(([k, v]) => H`<p style="margin:6px 0"><strong>${esc(k.replace(/_/g, " "))}</strong>: ${show(v)}</p>`).join("")}
+        ${(r.rules.sources || []).length ? H`<p><strong>sources</strong>: ${r.rules.sources.map(u => safeUrl(u)
+          ? H`<a href="${safeUrl(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>` : "").join(" · ")}</p>` : ""}
       </div></details>`).join("")}`;
 }
 
@@ -514,11 +544,11 @@ function checksSection(d) {
   const i = d.invoice;
   if (!d.checks.length && !i.tax_scenario) return "";
   const pill = { pass: "approved", warn: "needs_review", fail: "overdue" };
-  return `<h2>Tax checks</h2>
-    ${i.tax_scenario ? `<p style="margin:4px 0 8px">${esc(i.tax_scenario)}</p>` : ""}
-    ${d.checks.length ? `<div class="table-wrap"><table><tbody>${d.checks.map(c => `<tr>
-      <td><span class="pill ${pill[c.result]}">${esc(c.result)}</span></td>
-      <td style="white-space:normal">${esc(c.rule)}${c.detail ? `<br><span class="bar">${esc(c.detail)}</span>` : ""}</td>
+  return H`<h2>Tax checks</h2>
+    ${i.tax_scenario ? H`<p style="margin:4px 0 8px">${esc(i.tax_scenario)}</p>` : ""}
+    ${d.checks.length ? H`<div class="table-wrap"><table><tbody>${d.checks.map(c => H`<tr>
+      <td><span class="pill ${pill[c.result]}">${T(c.result)}</span></td>
+      <td style="white-space:normal">${esc(c.rule)}${c.detail ? H`<br><span class="bar">${esc(c.detail)}</span>` : ""}</td>
       <td>${esc(c.country)}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
 }
 
@@ -528,30 +558,29 @@ const groupIban = v => esc(v).replace(/(.{4})(?=.)/g, "$1 ");
 
 function bankCard(b, actions = true) {
   const pill = b.status === "verified" ? "approved" : b.status === "retired" ? "rejected" : "needs_review";
-  return `<div class="bank ${b.status}">
+  return H`<div class="bank ${b.status}">
     <div style="display:flex;justify-content:space-between;gap:8px">
       <span class="num-id">${b.iban ? groupIban(b.iban) : esc(b.account_number) + (b.bank_code ? " · " + esc(b.bank_code) : "")}</span>
-      <span class="pill ${pill}">${esc(b.status)}</span></div>
-    ${b.upi_id ? `<div>UPI <span class="num-id">${esc(b.upi_id)}</span></div>` : ""}
+      <span class="pill ${pill}">${T(b.status)}</span></div>
+    ${b.upi_id ? H`<div>UPI <span class="num-id">${esc(b.upi_id)}</span></div>` : ""}
     <div class="bar" style="margin:2px 0 0">${[b.account_holder, b.bank_name, b.bic, b.currency].filter(Boolean).map(esc).join(" · ")}
-      ${b.source === "invoice" ? " · read from an invoice" : ""}</div>
-    ${b.status === "verified" ? `<div class="bar" style="margin:2px 0 0">Verified by ${esc(b.verified_by)} on ${esc(b.verified_at)}: ${esc(b.verify_note)}</div>` : ""}
-    ${actions && b.status === "unverified" ? `<details style="margin-top:6px"><summary class="btn primary" style="display:inline-block">Verify…</summary>
+      ${b.source === "invoice" ? " · " + T("read from an invoice") : ""}</div>
+    ${b.status === "verified" ? H`<div class="bar" style="margin:2px 0 0">${T("Verified by {0} on {1}: {2}", esc(b.verified_by), esc(b.verified_at), esc(b.verify_note))}</div>` : ""}
+    ${actions && b.status === "unverified" ? H`<details style="margin-top:6px"><summary class="btn primary" style="display:inline-block">Verify…</summary>
       <form class="bank-verify" data-id="${b.id}" style="margin-top:6px">
         <label>How did you confirm these details? Use contact details you already had, not ones on the invoice.
           <input name="note" required placeholder="e.g. called vendor on the number in our contract"></label>
         <div class="actions"><button class="btn primary" type="submit">Mark verified</button></div>
       </form></details>` : ""}
-    ${actions && b.status !== "retired" ? `<div class="actions" style="margin-top:6px">
+    ${actions && b.status !== "retired" ? H`<div class="actions" style="margin-top:6px">
       <button class="btn danger" data-bank-retire="${b.id}">Retire</button></div>` : ""}
   </div>`;
 }
 
 function bankSection(accounts, partyId) {
-  return `<h2>Bank accounts</h2>
-    <p class="bar" style="display:block">Check new or changed details with the ${partyId ? "contact" : "bank"} using a phone number
-      or email you already had, never one from the invoice, before marking them verified.</p>
-    ${accounts.length ? accounts.map(b => bankCard(b)).join("") : `<p class="bar">None on file.</p>`}
+  return H`<h2>Bank accounts</h2>
+    <p class="bar" style="display:block">Check new or changed details using a phone number or email you already had, never one from the invoice, before marking them verified.</p>
+    ${accounts.length ? accounts.map(b => bankCard(b)).join("") : H`<p class="bar">None on file.</p>`}
     <details><summary class="link" style="text-decoration:none;cursor:pointer;margin:6px 0">Add a bank account</summary>
       <form class="grid bank-add" data-party="${partyId ?? ""}" style="margin-top:8px">
         <label class="wide">IBAN<input name="iban" autocomplete="off"></label>
@@ -561,7 +590,7 @@ function bankSection(accounts, partyId) {
         <label>Currency<input name="currency"></label>
         <label>Bank name<input name="bank_name"></label>
         <label>Account holder<input name="account_holder"></label>
-        ${partyId ? "" : `<label class="wide">UPI ID (India): prints a QR code to pay on your invoices. For an account already
+        ${partyId ? "" : H`<label class="wide">UPI ID (India): prints a QR code to pay on your invoices. For an account already
           listed, enter its number and code again with the UPI ID, then verify it again.
           <input name="upi_id" autocomplete="off" placeholder="name@bank"></label>`}
         <div class="actions wide"><button class="btn" type="submit">Add (starts unverified)</button></div>
@@ -577,7 +606,7 @@ async function refreshOpen() {
 
 document.addEventListener("click", e => {
   const r = e.target.closest("[data-bank-retire]");
-  if (r && confirm("Retire this bank account? Invoices asking for payment to it will be flagged."))
+  if (r && confirm(T("Retire this bank account? Invoices asking for payment to it will be flagged.")))
     write(`/api/bank-accounts/${r.dataset.bankRetire}/status`, { status: "retired" }, "Bank account retired", refreshOpen);
 });
 document.addEventListener("submit", e => {
@@ -596,14 +625,14 @@ document.addEventListener("submit", e => {
 
 function linesTable(d) {
   const taxed = d.lines.some(l => l.tax_rate != null), coded = d.lines.some(l => l.item_code);
-  return `<h2>Line items</h2>` + (d.lines.length ? `<div class="table-wrap"><table><thead><tr><th>Description</th>${coded ? "<th>Code</th>" : ""}
-    <th class="num">Qty</th><th class="num">Unit price</th>${taxed ? `<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
-    ${d.lines.map(l => `<tr><td style="white-space:normal">${esc(l.description)}</td>${coded ? `<td>${esc(l.item_code)}</td>` : ""}<td class="num">${l.quantity ?? ""}${l.unit ? " " + esc(l.unit) : ""}</td>
-      <td class="num">${dec(l.unit_price_cents)}</td>${taxed ? `<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
-      <td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="bar">None extracted.</p>`);
+  return H`<h2>Line items</h2>` + (d.lines.length ? H`<div class="table-wrap"><table><thead><tr><th>Description</th>${coded ? "<th>Code</th>" : ""}
+    <th class="num">Qty</th><th class="num">Unit price</th>${taxed ? H`<th class="num">Tax</th>` : ""}<th class="num">Amount</th></tr></thead><tbody>
+    ${d.lines.map(l => H`<tr><td style="white-space:normal">${esc(l.description)}</td>${coded ? H`<td>${esc(l.item_code)}</td>` : ""}<td class="num">${l.quantity ?? ""}${l.unit ? " " + esc(l.unit) : ""}</td>
+      <td class="num">${dec(l.unit_price_cents)}</td>${taxed ? H`<td class="num">${l.tax_rate ?? ""}%</td>` : ""}
+      <td class="num">${dec(l.amount_cents)}</td></tr>`).join("")}</tbody></table></div>` : H`<p class="bar">None extracted.</p>`);
 }
 
-const lineRow = (l = {}) => `<tr>
+const lineRow = (l = {}) => H`<tr>
   <td><input name="description" value="${esc(l.description)}" aria-label="Description" style="width:100%"></td>
   <td><input name="code" value="${esc(l.item_code)}" aria-label="Item code, e.g. HSN or SAC" size="6"></td>
   <td><input name="quantity" value="${l.quantity ?? 1}" aria-label="Quantity" size="4" inputmode="decimal"></td>
@@ -617,9 +646,9 @@ const splitText = s => s ? JSON.parse(s).map(p => `${p.name} ${p.share}`).join("
 function draftEditor(d) {
   const i = d.invoice || {};
   const lines = d.lines && d.lines.length ? d.lines : [{}];
-  return `<form id="draft" class="grid" style="margin-top:8px">
+  return H`<form id="draft" class="grid" style="margin-top:8px">
     <label class="wide">Customer<select name="customer_id" required><option value="">Choose…</option>
-      ${(state.contacts || []).map(c => `<option value="${c.id}"${c.id === i.party_id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}
+      ${(state.contacts || []).map(c => H`<option value="${c.id}"${c.id === i.party_id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}
     </select></label>
     <p class="bar wide" style="margin:-4px 0 0">New customer? Add them under <button class="link" type="button" data-goto="contacts">Contacts</button> first.</p>
     <label>Due date (blank: from payment terms)<input name="due_date" type="date" value="${esc(i.due_date)}"></label>
@@ -630,41 +659,41 @@ function draftEditor(d) {
       <tbody>${lines.map(lineRow).join("")}</tbody></table>
       <button class="link" type="button" id="add-line" style="margin-top:6px">+ Add line</button></div>
     <label class="wide">Notes printed on the invoice<textarea name="notes" placeholder="e.g. VAT reverse charged">${esc(i.notes)}</textarea></label>
-    ${i.id ? `<p class="wide" style="margin:0">Subtotal ${money(i.subtotal_cents, i.currency)} · tax ${money(i.tax_cents, i.currency)} ·
+    ${i.id ? H`<p class="wide" style="margin:0">Subtotal ${money(i.subtotal_cents, i.currency)} · tax ${money(i.tax_cents, i.currency)} ·
       <strong>total ${money(i.total_cents, i.currency)}</strong></p>` : ""}
-    <div class="actions wide"><button class="btn" type="submit">${i.id ? "Save draft" : "Create draft"}</button>
-      ${i.id ? `<a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Preview</a>
-        <button class="btn primary" type="button" id="issue">Issue ${docType(i).toLowerCase()}</button>
+    <div class="actions wide"><button class="btn" type="submit">${T(i.id ? "Save draft" : "Create draft")}</button>
+      ${i.id ? H`<a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Preview</a>
+        <button class="btn primary" type="button" id="issue">${T("Issue")}</button>
         <button class="btn danger" type="button" data-status="rejected">Discard</button>` : ""}</div>
   </form>
-  ${i.id ? `<p class="bar" style="display:block">Save before issuing. Issuing gives it the next number and today's date, and locks it.</p>` : ""}`;
+  ${i.id ? H`<p class="bar" style="display:block">Save before issuing. Issuing gives it the next number and today's date, and locks it.</p>` : ""}`;
 }
 
 function ownInvoiceHtml(d) {
-  const i = d.invoice, co = state.company?.legal_name || "";
+  const i = d.invoice, sh = d.share;
   if (i.issue_state === "draft" && i.status !== "rejected") return draftEditor(d);
-  if (i.issue_state === "draft") return `<p>Discarded draft.</p>
+  if (i.issue_state === "draft") return H`<p>Discarded draft.</p>
     <div class="actions"><button class="btn" data-status="needs_review">Restore draft</button></div>`;
-  const mail = i.party_email ? `mailto:${encodeURIComponent(i.party_email)}?subject=${encodeURIComponent(`${docType(i)} ${i.number} from ${co}`)}` +
-    `&body=${encodeURIComponent(`Hello,\n\nPlease find attached ${docType(i).toLowerCase()} ${i.number} for ${money(i.total_cents, i.currency)}` +
-    `${i.due_date ? `, due ${i.due_date}` : ""}.\n\nKind regards,\n${co}`)}` : "";
+  const mail = i.party_email && sh
+    ? `mailto:${encodeURIComponent(i.party_email)}?subject=${encodeURIComponent(sh.subject)}&body=${encodeURIComponent(sh.text)}` : "";
   const ei = i.e_invoice ? JSON.parse(i.e_invoice) : {};
-  return `${ei.irn || ei.ewb_no ? `<div class="bank">${ei.irn ? `IRN <span class="num-id" style="word-break:break-all">${esc(ei.irn)}</span>
-      <br>Ack ${esc(ei.ack_no)}${ei.ack_date ? " · " + esc(ei.ack_date) : ""}${ei.qr_image ? "" : ` · <span class="flag">QR image not saved</span>`}` : ""}
+  return H`${ei.irn || ei.ewb_no ? H`<div class="bank">${ei.irn ? H`IRN <span class="num-id" style="word-break:break-all">${esc(ei.irn)}</span>
+      <br>Ack ${esc(ei.ack_no)}${ei.ack_date ? " · " + esc(ei.ack_date) : ""}${ei.qr_image ? "" : H` · <span class="flag">QR image not saved</span>`}` : ""}
       ${ei.ewb_no ? `${ei.irn ? "<br>" : ""}E-way bill ${esc(ei.ewb_no)}${ei.ewb_valid_until ? " · valid until " + esc(ei.ewb_valid_until) : ""}` : ""}</div>` : ""}
-    <p style="margin:8px 0">${i.status === "rejected" ? "Void." : `Issued ${esc(i.issue_date)}${i.due_date ? `, due ${esc(i.due_date)}` : ""}.`}
-      ${i.sent_at ? `Sent to ${esc(i.sent_to)} on ${esc(i.sent_at)} (UTC).` : "Not sent yet."}</p>
+    <p style="margin:8px 0">${i.status === "rejected" ? T("Void.") : T("Issued {0}.", esc(i.issue_date)) + (i.due_date ? " " + T("Due {0}.", esc(i.due_date)) : "")}
+      ${i.sent_at ? T("Sent to {0} on {1} (UTC).", esc(i.sent_to), esc(i.sent_at)) : T("Not sent yet.")}</p>
     <div class="actions">
       <a class="btn" href="/invoices/${i.id}/print" target="_blank" rel="noopener">Print / save as PDF</a>
-      ${mail && i.status !== "rejected" ? `<a class="btn" href="${esc(mail)}">Email…</a>` : ""}
-      ${i.status !== "rejected" ? `<button class="btn danger" data-status="rejected">Void</button>` : ""}
+      ${mail ? H`<a class="btn" href="${esc(mail)}">Email…</a>` : ""}
+      ${sh ? H`<a class="btn" href="${esc(sh.whatsapp)}" target="_blank" rel="noopener noreferrer">Share on WhatsApp</a>` : ""}
+      ${i.status !== "rejected" ? H`<button class="btn danger" data-status="rejected">Void</button>` : ""}
     </div>
-    ${i.status !== "rejected" ? `<form class="grid" id="sent" style="margin-top:8px">
-      <label class="wide">Sent to (save the PDF, attach it to the email, then record it here)
-        <input name="to" type="email" value="${esc(i.sent_to || i.party_email)}" required></label>
+    ${i.status !== "rejected" ? H`<form class="grid" id="sent" style="margin-top:8px">
+      <label class="wide">Sent to (save the PDF, attach it to the email or chat, then record the address or number here)
+        <input name="to" value="${esc(i.sent_to || i.party_email || sh?.phone)}" required></label>
       <div class="actions wide"><button class="btn" type="submit">Mark as sent</button></div></form>` : ""}
-    ${i.status !== "rejected" && i.doc_type !== "credit_note" ? `<form class="grid" id="paylink" style="margin-top:8px">
-      <label class="wide">Payment link (optional: make one for ${money(i.balance_cents, i.currency)} in Stripe, Razorpay or similar, and it prints on the invoice)
+    ${i.status !== "rejected" && i.doc_type !== "credit_note" ? H`<form class="grid" id="paylink" style="margin-top:8px">
+      <label class="wide">${T("Payment link (optional: make one for {0} in Stripe, Razorpay or similar, and it prints on the invoice)", money(i.balance_cents, i.currency))}
         <input name="url" type="url" value="${esc(i.payment_url)}" placeholder="https://"></label>
       <div class="actions wide"><button class="btn" type="submit">Save link</button></div></form>` : ""}`;
 }
@@ -674,7 +703,7 @@ async function newDraft() {
   state.contacts = await api("/api/contacts").catch(() => []);
   const aside = $("#detail");
   showPanel();
-  aside.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+  aside.innerHTML = H`<div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
       <strong>New invoice</strong><button class="btn" id="close" aria-label="Close details">✕</button></div>
     ${draftEditor({ invoice: null, lines: [] })}`;
   $("#close").onclick = closePanel;
@@ -697,15 +726,14 @@ function bindDraft(aside, id) {
   };
   const issue = form.querySelector("#issue");
   if (issue) issue.onclick = () => {
-    const what = issue.textContent.replace("Issue ", "");
-    if (confirm(`Issue this ${what}? It gets the next number and today's date, and cannot be changed afterwards.`))
-      write(`/api/invoices/${id}/issue`, {}, `${what[0].toUpperCase() + what.slice(1)} issued`);
+    if (confirm(T("Issue it? It gets the next number and today's date, and cannot be changed afterwards.")))
+      write(`/api/invoices/${id}/issue`, {}, "Issued");
   };
 }
 
 // ---------- bank statement lines ----------
 
-const txnPill = t => `<span class="pill ${{ matched: "approved", partial: "partial", unmatched: "needs_review", ignored: "rejected" }[t.state]}">${esc(t.state)}</span>`;
+const txnPill = t => H`<span class="pill ${{ matched: "approved", partial: "partial", unmatched: "needs_review", ignored: "rejected" }[t.state]}">${T(t.state)}</span>`;
 
 async function openTxn(id) {
   state.txn = id; state.id = state.contact = null;
@@ -718,37 +746,37 @@ async function renderTxn(d) {
   state.txn = t.id; state.id = state.contact = state.order = null; showPanel();
   const open = t.state === "ignored" || t.state === "matched" ? [] :
     (await api(`/api/invoices?status=approved&kind=${kind}&open=1`)).filter(i => i.currency === t.currency);
-  aside.innerHTML = `
+  aside.innerHTML = H`
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-      <div><strong>${t.amount_cents > 0 ? "Money in" : "Money out"} · ${money(Math.abs(t.amount_cents), t.currency)}</strong><br>
+      <div><strong>${T(t.amount_cents > 0 ? "Money in" : "Money out")} · ${money(Math.abs(t.amount_cents), t.currency)}</strong><br>
         <span class="bar" style="margin:0">${esc(t.booked_on)} · ${txnPill(t)}</span></div>
       <button class="btn" id="close" aria-label="Close details">✕</button></div>
-    <p>${esc(t.counterparty) || "<span class=bar>No counterparty</span>"}${t.counterparty_iban ? ` · <span class="num-id">${groupIban(t.counterparty_iban)}</span>` : ""}<br>
+    <p>${esc(t.counterparty) || H`<span class=bar>No counterparty</span>`}${t.counterparty_iban ? H` · <span class="num-id">${groupIban(t.counterparty_iban)}</span>` : ""}<br>
       ${esc([t.description, t.reference].filter(Boolean).join(" · "))}</p>
     <p class="bar" style="display:block">Account <span class="num-id">${groupIban(t.account)}</span>${t.bank_name ? " · " + esc(t.bank_name) : ""}
-      ${t.statement_file ? ` · from ${esc(t.statement_file)}` : ""}</p>
-    ${t.state === "ignored" ? `<div class="flags">Ignored by ${esc(t.ignored_by)}: ${esc(t.ignored_note)} · account ${esc(t.account_code || "1900")}</div>
+      ${t.statement_file ? ` · ${T("from {0}", esc(t.statement_file))}` : ""}</p>
+    ${t.state === "ignored" ? H`<div class="flags">${T("Ignored by {0}: {1} · account {2}", esc(t.ignored_by), esc(t.ignored_note), esc(t.account_code || "1900"))}</div>
       <div class="actions"><button class="btn" id="unignore">Undo ignore</button></div>` : ""}
 
-    ${d.payments.length ? `<h2>Matched to</h2><div class="table-wrap"><table><tbody>${d.payments.map(p => `<tr>
+    ${d.payments.length ? H`<h2>Matched to</h2><div class="table-wrap"><table><tbody>${d.payments.map(p => H`<tr>
       <td><button class="link" data-id="${p.invoice_id}">${esc(p.number)}</button> · ${esc(p.party)}</td>
       <td class="num">${money(p.amount_cents, t.currency)}</td>
       <td><button class="link" data-del-payment="${p.id}" aria-label="Unmatch ${esc(p.number)}">unmatch</button></td></tr>`).join("")}
       </tbody></table></div>` : ""}
 
-    ${t.state === "unmatched" || t.state === "partial" ? `
-      <h2>Suggested ${kind === "receivable" ? "invoices" : "bills"} · ${money(t.unmatched_cents, t.currency)} to match</h2>
-      ${d.suggestions.length ? d.suggestions.map(s => `<div class="bank${s.warnings.length ? " bank-alert" : ""}">
+    ${t.state === "unmatched" || t.state === "partial" ? H`
+      <h2>${T("Suggestions · {0} to match", money(t.unmatched_cents, t.currency))}</h2>
+      ${d.suggestions.length ? d.suggestions.map(s => H`<div class="bank${s.warnings.length ? " bank-alert" : ""}">
         <div style="display:flex;justify-content:space-between;gap:8px">
           <span><button class="link" data-id="${s.invoice.id}">${esc(s.invoice.number)}</button> · ${esc(s.invoice.party)}</span>
-          <span>${money(s.invoice.balance_cents, s.invoice.currency)} open</span></div>
+          <span>${T("{0} open", money(s.invoice.balance_cents, s.invoice.currency))}</span></div>
         <div class="bar" style="margin:2px 0 0">${esc(s.reasons.join(", "))}</div>
-        ${s.warnings.map(w => `<div class="flag">⚠ ${esc(w)}</div>`).join("")}
+        ${s.warnings.map(w => H`<div class="flag">⚠ ${esc(w)}</div>`).join("")}
         <div class="actions" style="margin-top:6px"><button class="btn primary" data-match="${s.invoice.id}">Match</button></div>
-      </div>`).join("") : `<p class="bar">No likely match. Pick one below, or ignore the line if it pays no invoice.</p>`}
-      ${open.length ? `<form class="grid" id="match" style="margin-top:8px">
-        <label class="wide">Other open ${kind === "receivable" ? "invoice" : "bill"}<select name="invoice_id" required><option value="">Choose…</option>
-          ${open.map(i => `<option value="${i.id}">${esc(i.number)} · ${esc(i.party)} · ${dec(i.balance_cents)} open</option>`).join("")}</select></label>
+      </div>`).join("") : H`<p class="bar">No likely match. Pick one below, or ignore the line if it pays no invoice.</p>`}
+      ${open.length ? H`<form class="grid" id="match" style="margin-top:8px">
+        <label class="wide">${T(kind === "receivable" ? "Other open invoice" : "Other open bill")}<select name="invoice_id" required><option value="">Choose…</option>
+          ${open.map(i => H`<option value="${i.id}">${esc(i.number)} · ${esc(i.party)} · ${T("{0} open", dec(i.balance_cents))}</option>`).join("")}</select></label>
         <label>Amount (blank: as much as fits)<input name="amount" inputmode="decimal"></label>
         <div class="actions wide"><button class="btn" type="submit">Match</button></div></form>` : ""}
       <form class="grid" id="ignore" style="margin-top:12px">
@@ -762,7 +790,7 @@ async function renderTxn(d) {
   if ($("#ignore")) $("#ignore").onsubmit = e => { e.preventDefault(); post("ignore", { note: e.target.note.value, account: e.target.account.value }, "Line ignored"); };
   if ($("#unignore")) $("#unignore").onclick = () => post("ignore", { note: "" }, "Ignore undone");
   aside.querySelectorAll("[data-del-payment]").forEach(b => b.onclick = () => {
-    if (confirm("Unmatch? The payment is removed from the invoice and stays in the history log."))
+    if (confirm(T("Unmatch? The payment is removed from the invoice and stays in the history log.")))
       write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Unmatched", () => openTxn(t.id));
   });
 }
@@ -776,14 +804,14 @@ async function openAccount(code) {
     const rows = await api(`/api/ledger?account=${encodeURIComponent(code)}&from=${p.from || ""}&to=${p.to || ""}`);
     const a = (state.accounts || []).find(x => x.code === code) || { code, name: "" };
     showPanel();
-    aside.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-        <strong>${esc(a.code)} ${esc(a.name)}</strong><button class="btn" id="close" aria-label="Close details">✕</button></div>
-      <p class="bar">${p.from ? `${esc(p.from)} to ${esc(p.to)}` : "All dates"} · ${rows.length} entries</p>
-      ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>From</th><th>Memo</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>
-      ${rows.map(r => `<tr><td>${esc(r.entry_date)}</td><td>${esc(r.source)}</td><td style="white-space:normal">${esc(r.memo)}</td>
+    aside.innerHTML = H`<div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
+        <strong>${esc(a.code)} ${esc(T(a.name))}</strong><button class="btn" id="close" aria-label="Close details">✕</button></div>
+      <p class="bar">${p.from ? `${esc(p.from)} – ${esc(p.to)}` : T("All dates")} · ${T("{0} entries", rows.length)}</p>
+      ${rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Date</th><th>From</th><th>Memo</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>
+      ${rows.map(r => H`<tr><td>${esc(r.entry_date)}</td><td>${T(r.source)}</td><td style="white-space:normal">${esc(r.memo)}</td>
         <td class="num">${r.amount_cents > 0 ? money(r.amount_cents, r.currency) : ""}</td>
         <td class="num">${r.amount_cents < 0 ? money(-r.amount_cents, r.currency) : ""}</td></tr>`).join("")}</tbody></table></div>`
-      : `<div class="empty">No entries.</div>`}`;
+      : H`<div class="empty">No entries.</div>`}`;
     $("#close").onclick = closePanel;
   } catch (e) { toast(e.message, true); }
 }
@@ -799,35 +827,35 @@ function renderOrder(d) {
   state.order = o.id; state.id = state.contact = state.txn = null; showPanel();
   const next = { open: ["accepted", "declined"], sent: ["accepted", "declined"], accepted: ["closed"],
                  declined: ["open"], closed: ["open"] }[o.status];
-  aside.innerHTML = `
+  aside.innerHTML = H`
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-      <div><strong>${quote ? "Quote to" : "Purchase order to"} ${esc(o.party)}</strong><br>
-        <span class="bar" style="margin:0">#${esc(o.number)} · <span class="pill ${o.status}">${esc(o.status)}</span></span></div>
+      <div><strong>${T(quote ? "Quote to {0}" : "Purchase order to {0}", esc(o.party))}</strong><br>
+        <span class="bar" style="margin:0">#${esc(o.number)} · <span class="pill ${o.status}">${T(o.status)}</span></span></div>
       <button class="btn" id="close" aria-label="Close details">✕</button></div>
-    <p>${esc(o.issue_date)}${o.valid_until ? ` · ${quote ? "valid until" : "deliver by"} ${esc(o.valid_until)}` : ""}
-      ${o.sent_to ? `<br>Sent to ${esc(o.sent_to)} on ${esc(o.sent_at)} (UTC)` : ""}</p>
+    <p>${esc(o.issue_date)}${o.valid_until ? ` · ${T(quote ? "valid until {0}" : "deliver by {0}", esc(o.valid_until))}` : ""}
+      ${o.sent_to ? H`<br>${T("Sent to {0} on {1} (UTC).", esc(o.sent_to), esc(o.sent_at))}` : ""}</p>
     <div class="table-wrap"><table><thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Unit price</th>
       <th class="num">Tax</th><th class="num">Amount</th></tr></thead><tbody>
-      ${d.lines.map(l => `<tr><td>${esc(l.description)}</td><td class="num">${l.quantity}</td>
+      ${d.lines.map(l => H`<tr><td>${esc(l.description)}</td><td class="num">${l.quantity}</td>
         <td class="num">${money(l.unit_price_cents, o.currency)}</td><td class="num">${l.tax_rate}%</td>
         <td class="num">${money(l.amount_cents, o.currency)}</td></tr>`).join("")}</tbody></table></div>
     <p>Subtotal ${money(o.subtotal_cents, o.currency)} · tax ${money(o.tax_cents, o.currency)} · <strong>total ${money(o.total_cents, o.currency)}</strong></p>
-    ${o.notes ? `<p>${esc(o.notes)}</p>` : ""}
+    ${o.notes ? H`<p>${esc(o.notes)}</p>` : ""}
     <div class="actions">
       <a class="btn" href="/orders/${o.id}/print" target="_blank" rel="noopener">Print / save as PDF</a>
-      ${quote && !["declined", "closed"].includes(o.status) ? `<button class="btn primary" id="to-invoice">Make draft invoice</button>` : ""}
-      ${next.map(s => `<button class="btn" data-order-status="${s}">Mark ${s === "open" ? "open again" : s}</button>`).join("")}
+      ${quote && !["declined", "closed"].includes(o.status) ? H`<button class="btn primary" id="to-invoice">Make draft invoice</button>` : ""}
+      ${next.map(s => H`<button class="btn" data-order-status="${s}">${T("Mark " + (s === "open" ? "open again" : s))}</button>`).join("")}
     </div>
-    ${["open", "sent"].includes(o.status) ? `<form class="grid" id="order-sent" style="margin-top:8px">
+    ${["open", "sent"].includes(o.status) ? H`<form class="grid" id="order-sent" style="margin-top:8px">
       <label class="wide">Sent to (save the PDF, attach it to the email, then record it here)
         <input name="to" required placeholder="name@example.com"></label>
       <div class="actions wide"><button class="btn" type="submit">Mark as sent</button></div></form>` : ""}
-    <h2>${quote ? "Invoices" : "Bills"} from this ${quote ? "quote" : "order"}</h2>
-    ${d.invoices.length ? d.invoices.map(i => `<button class="link" data-id="${i.id}">${esc(i.number)}</button>
-      ${money(i.total_cents, o.currency)} · ${esc(i.status.replace("_", " "))}${i.flags ? ` <span class="flag">⚠ ${esc(i.flags)}</span>` : ""}`).join("<br>")
-      : `<p class="bar">None yet.${quote ? "" : " Bills that give this PO number are matched against it."}</p>`}`;
+    <h2>${T(quote ? "Invoices from this quote" : "Bills from this order")}</h2>
+    ${d.invoices.length ? d.invoices.map(i => H`<button class="link" data-id="${i.id}">${esc(i.number)}</button>
+      ${money(i.total_cents, o.currency)} · ${T(i.status.replace("_", " "))}${i.flags ? H` <span class="flag">⚠ ${flags(i.flags)}</span>` : ""}`).join("<br>")
+      : H`<p class="bar">${T(quote ? "None yet." : "None yet. Bills that give this PO number are matched against it.")}</p>`}`;
   $("#close").onclick = closePanel;
-  const status = (s, to) => write(`/api/orders/${o.id}/status`, { status: s, to }, `Marked ${s}`, renderOrder);
+  const status = (s, to) => write(`/api/orders/${o.id}/status`, { status: s, to }, T("Marked {0}", T(s)), renderOrder);
   aside.querySelectorAll("[data-order-status]").forEach(b => b.onclick = () => status(b.dataset.orderStatus));
   const sent = $("#order-sent");
   if (sent) sent.onsubmit = e => { e.preventDefault(); status("sent", sent.to.value); };
@@ -849,24 +877,26 @@ function renderContact(d) {
   const c = d.contact, aside = $("#detail");
   state.contact = c.id || null; showPanel();
   const f = (name, label, type = "text", cls = "") =>
-    `<label class="${cls}">${label}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
-  aside.innerHTML = `
+    H`<label class="${cls}">${T(label)}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
+  aside.innerHTML = H`
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
-      <strong>${c.id ? esc(c.name) : "New contact"}</strong>
+      <strong>${c.id ? esc(c.name) : T("New contact")}</strong>
       <button class="btn" id="close" aria-label="Close details">✕</button></div>
     <form class="grid" id="contact" style="margin-top:12px">
       ${f("name", "Name", "text", "wide")}
       <label>Role<select name="role">${["customer", "vendor", "both"].map(r =>
-        `<option${c.role === r ? " selected" : ""}>${r}</option>`).join("")}</select></label>
+        `<option value="${r}"${c.role === r ? " selected" : ""}>${T(r)}</option>`).join("")}</select></label>
       ${f("tax_id", "VAT number / tax ID")}
       ${f("country", "Country (2 letters)")}${f("currency", "Currency")}
       ${f("payment_terms_days", "Payment terms (days)", "number")}${f("email", "Email", "email")}
+      ${f("phone", "Phone, with country code (for WhatsApp)", "tel")}
+      <label>Language of their invoices<select name="language"><option value="">English</option>${languageOptions(c.language)}</select></label>
       ${f("peppol_id", "Peppol ID (scheme:id)", "text", "wide")}
       <label class="wide">Address<textarea name="address">${esc(c.address)}</textarea></label>
       <label class="wide">Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
-      <div class="actions wide"><button class="btn primary" type="submit">${c.id ? "Save changes" : "Add contact"}</button></div>
+      <div class="actions wide"><button class="btn primary" type="submit">${T(c.id ? "Save changes" : "Add contact")}</button></div>
     </form>
-    ${c.id ? bankSection(d.bank_accounts, c.id) + `<h2>Invoices</h2>${invoiceTable(d.invoices)}` : ""}`;
+    ${c.id ? bankSection(d.bank_accounts, c.id) + H`<h2>Invoices</h2>${invoiceTable(d.invoices)}` : ""}`;
   $("#close").onclick = closePanel;
   $("#contact").onsubmit = e => {
     e.preventDefault();
@@ -890,7 +920,7 @@ $("#view-wrap").addEventListener("click", e => {
   if (jb) return write(`/api/journals/${jb.dataset.journal}/status`, { status: jb.dataset.jstatus },
     jb.dataset.jstatus === "approved" ? "Journal approved" : "Journal rejected", () => {});
   const rec = e.target.closest("[data-recurring]");
-  if (rec) return write(`/api/recurring/${rec.dataset.recurring}`, {}, rec.textContent === "Pause" ? "Paused" : "Resumed", () => {});
+  if (rec) return write(`/api/recurring/${rec.dataset.recurring}`, {}, rec.dataset.recurring.endsWith("pause") ? "Paused" : "Resumed", () => {});
   const acct = e.target.closest("[data-account]");
   if (acct) return openAccount(acct.dataset.account);
   const contact = e.target.closest("[data-contact]");
@@ -924,8 +954,8 @@ $("#view").addEventListener("submit", e => {
   if (e.target.id === "lock") {
     e.preventDefault();
     return write("/api/lock", Object.fromEntries(new FormData(e.target)), "Saved", d => {
-      const left = Object.entries(d.left_open).filter(([, n]) => n).map(([what, n]) => `${what} (${n})`).join(", ");
-      if (left) toast(`Locked, but this period still has open work: ${left}. Unlock it to finish that.`, true);
+      const left = Object.entries(d.left_open).filter(([, n]) => n).map(([what, n]) => `${T(what)} (${n})`).join(", ");
+      if (left) toast(T("Locked, but this period still has open work: {0}. Unlock it to finish that.", left), true);
     });
   }
   if (e.target.id !== "company") return;

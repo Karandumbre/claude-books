@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import io
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -953,7 +955,7 @@ class CreditNoteTest(unittest.TestCase):
         self.assertEqual(docs[cn["number"]]["original_number"], self.inv["number"])
         page = books.render_invoice(self.conn, cn["id"])
         self.assertIn("<h1>Credit note</h1>", page)
-        self.assertIn(f"For invoice {self.inv['number']}", page)
+        self.assertIn(f"For invoice: {self.inv['number']}", page)
         self.assertNotIn("Payment</strong>", page)
         self.assertEqual(books.get_invoice(self.conn, self.inv["id"])["notes_against"][0]["number"], cn["number"])
 
@@ -1061,7 +1063,7 @@ class PayFromInvoiceTest(unittest.TestCase):
         self.assertNotIn("UPI", page())  # not verified by a person yet
         books.set_bank_status(self.conn, acct["id"], "verified", "Priya", "bank app")
         self.assertIn(qr.svg(link.format("1149.50"), "UPI payment QR code"), page())
-        self.assertIn("INR 1,149.50 to tulip@okhdfc", page())
+        self.assertIn("INR 1,149.50 · tulip@okhdfc", page())
         books.add_payment(self.conn, inv["id"], "149.50", actor="Priya")
         self.assertIn(qr.svg(link.format("1000.00"), "UPI payment QR code"), page())
         books.add_payment(self.conn, inv["id"], "1000", actor="Priya")
@@ -1178,6 +1180,59 @@ class LockTest(unittest.TestCase):
         books.set_status(self.conn, self.bill["id"], "rejected", "Priya")
         self.assertEqual([r[0] for r in self.conn.execute("SELECT action FROM audit_log WHERE action LIKE 'period%' ORDER BY id")],
                          ["period locked", "period unlocked"])
+
+
+class LanguageTest(unittest.TestCase):
+    setUp, tearDown = BooksTest.setUp, BooksTest.tearDown
+
+    def test_every_translation_fits_its_text(self):
+        holes = lambda text: sorted(re.findall(r"\{\w+\}", text))
+        for code, lang in books.LANGUAGES.items():
+            self.assertTrue(lang["name"], code)
+            for part in ("invoice", "dashboard"):
+                for text, translated in lang[part].items():
+                    with self.subTest(code, text=text):
+                        self.assertTrue(translated)
+                        self.assertEqual(holes(text), holes(translated))
+
+    def issued(self, **contact):
+        conn = self.conn
+        acct = books.add_bank_account(conn, None, {"iban": IBAN_B, "currency": "EUR"}, "Karan")["id"]
+        books.set_bank_status(conn, acct, "verified", "Karan", "checked")
+        c = books.save_contact(conn, None, {"name": "Müller & Söhne", "role": "customer", **contact}, "Karan")["contact"]["id"]
+        d = books.create_draft(conn, {"customer": {"id": c}, "currency": "EUR", "due_date": "2099-01-31",
+                                      "lines": [{"description": "Total", "unit_price": "1000", "tax_rate": "21"}]})["id"]
+        self.assertIsNone(books.get_invoice(conn, d)["share"])  # a draft is not for sending
+        return books.issue_invoice(conn, d, "Karan")["invoice"]
+
+    def test_invoice_in_the_customers_language(self):
+        i = self.issued(language="DE", phone="+49 (151) 234-56789")
+        page = books.render_invoice(self.conn, i["id"])
+        for text in ('<html lang="de" dir="ltr">', " / Rechnung</h1>", "Fällig am: 2099-01-31", "USt. 21% auf EUR 1,000.00", "Gesamtbetrag"):
+            self.assertIn(text, page)
+        self.assertIn("<td>Total</td>", page)  # what the user wrote is never translated
+        books.set_payment_link(self.conn, i["id"], "https://pay.example/x?a=1&b=2", "Karan")
+        share = books.get_invoice(self.conn, i["id"])["share"]
+        self.assertIn(f"Rechnung {i['number']} von", share["text"])
+        self.assertIn("Online bezahlen: https://pay.example/x?a=1&b=2", share["text"])
+        url = urllib.parse.urlparse(share["whatsapp"])
+        self.assertEqual((url.netloc, url.path), ("wa.me", "/4915123456789"))
+        self.assertEqual(urllib.parse.parse_qs(url.query), {"text": [share["text"]]})
+        books.mark_sent(self.conn, i["id"], "+4915123456789", "Karan")
+        row = {**books.get_row(self.conn, i["id"]), "days_overdue": 3, "party_email": "m@example.com"}
+        self.assertEqual(books.reminder(self.conn, row)["to"], "m@example.com")  # an email never goes to a phone number
+        books.set_status(self.conn, i["id"], "rejected", "Karan")
+        self.assertIsNone(books.get_invoice(self.conn, i["id"])["share"])
+
+    def test_english_stays_and_bad_contact_details_are_refused(self):
+        i = self.issued()
+        page = books.render_invoice(self.conn, i["id"])
+        self.assertIn('<html lang="en" dir="ltr">', page)
+        self.assertNotIn(" / ", page[page.index("<body>"):page.index("<table")].replace("VAT / tax ID", ""))
+        self.assertTrue(books.get_invoice(self.conn, i["id"])["share"]["whatsapp"].startswith("https://wa.me/?text="))
+        for field, value in (("phone", "0151 23456789"), ("phone", "+49 call me"), ("language", "xx")):
+            with self.subTest(value), self.assertRaisesRegex(ValueError, field):
+                books.save_contact(self.conn, i["party_id"], {field: value}, "Karan")
 
 
 class RecurringTest(unittest.TestCase):

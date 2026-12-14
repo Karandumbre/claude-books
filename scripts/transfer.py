@@ -30,7 +30,7 @@ ALIASES = {
     "tax_id": "tax id, gstin, gst number, vat number, vat no, tax number, tax reg no",
     "address": "address, billing address, bill address, street address, street", "city": "city, billing city",
     "state": "state, billing state", "zip": "zip, pincode, pin code, postcode, postal code, billing zip",
-    "notes": "notes, note", "peppol_id": "peppol id", "payment_terms_days": "payment terms days", "currency": "currency",
+    "phone": "phone, mobile, phone number, phone numbers", "language": "language", "notes": "notes, note", "peppol_id": "peppol id", "payment_terms_days": "payment terms days", "currency": "currency",
     "kind": "kind", "doc_type": "doc type, transaction type, type", "original_number": "original number",
     "party": "party, customer, customer name, customer full name, vendor, vendor name, supplier, name, display name",
     "number": "number, invoice number, invoice no, bill number, bill no, num, no, ref no, doc number",
@@ -217,7 +217,7 @@ def tally_files(conn, company, ledger, lines):
                     box = el(ledger_el, "ADDRESS.LIST")
                     for part in party["address"].splitlines():
                         el(box, "ADDRESS", part)
-                for tag, value in (("EMAIL", party["email"]), ("PARTYGSTIN", party["tax_id"])):
+                for tag, value in (("EMAIL", party["email"]), ("LEDGERMOBILE", party["phone"]), ("PARTYGSTIN", party["tax_id"])):
                     if value:
                         el(ledger_el, tag, value)
         return names[key]
@@ -393,6 +393,10 @@ class Import:
             r["role"] = "customer" if self.kind == "receivable" else "vendor"
         if len(r.get("country", "")) > 2:
             r["notes"] = "\n".join(x for x in (r.get("notes"), f"Country: {r.pop('country')}") if x)  # we store a 2-letter code
+        try:
+            books.clean_field("phone", r.get("phone"))
+        except ValueError:  # no country code; a person can add it
+            r["notes"] = "\n".join(x for x in (r.get("notes"), f"Phone: {r.pop('phone')}") if x)
         tax_id = books.norm_tax_id(r.get("tax_id"))
         old = (tax_id and self.conn.execute("SELECT * FROM parties WHERE tax_id = ?", (tax_id,)).fetchone()) or \
             self.conn.execute("SELECT * FROM parties WHERE name = ?", (r.get("name"),)).fetchone()
@@ -447,7 +451,7 @@ class Import:
         """A zip made by export_zip."""
         tables = {}
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            for name, cols in (("accounts", None), ("contacts", books.CONTACT_FIELDS), ("invoices", INVOICE_COLS),
+            for name, cols in (("accounts", None), ("contacts", ("name", "role")), ("invoices", INVOICE_COLS),
                                ("invoice_lines", LINE_COLS), ("payments", PAYMENT_COLS)):
                 try:
                     info = z.getinfo(f"{name}.csv")
@@ -522,7 +526,7 @@ class Import:
             days = re.match(r"(\d+)\s*Days?\b", last("BILLCREDITPERIOD"), re.I)
             country = last("COUNTRYNAME", "COUNTRYOFRESIDENCE")
             self.row(f"ledger {name}", lambda: self.contact({
-                "name": name.strip(), "role": role, "email": last("EMAIL"), "tax_id": last("PARTYGSTIN", "GSTIN"),
+                "name": name.strip(), "role": role, "email": last("EMAIL"), "phone": last("LEDGERMOBILE", "LEDGERPHONE"), "tax_id": last("PARTYGSTIN", "GSTIN"),
                 "address": "\n".join([*every("ADDRESS"), *(x for x in (last("LEDSTATENAME"), last("PINCODE")) if x)]),
                 "country": "IN" if country == "India" else country, "payment_terms_days": days[1] if days else ""}))
         bills = []

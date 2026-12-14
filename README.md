@@ -87,6 +87,17 @@ and compare the trial balance. They cover your main currency only.
 from QuickBooks reports saved as CSV, and from Tally exports (Masters, Bills Receivable, Bills Payable) saved as XML. Claude
 shows you what it would add before saving. Invoices then wait in Review for you, like any other.
 
+## Other languages
+
+Pick the dashboard's language at the top right. Each contact can also have a language: their invoices, quotes and the
+message that goes with them are then printed in it. The legal title stays and gets the translation next to it
+("Invoice / Rechnung"). English and German are included; a German speaker should still check the accounting words.
+
+To add a language, copy the `"de"` block in [scripts/languages.json](scripts/languages.json), give it your language code
+and `"name"`, and translate the right-hand side. Keep `{0}` and `{amount}` as they are. For a language written from right
+to left, add `"dir": "rtl"`. No code changes; a text you leave out stays English. Pull requests are welcome. What Claude
+writes itself (notes, tax checks, reminder emails), error messages and the history stay as they are.
+
 ## Receipts and petty cash
 
 Upload a receipt or till slip (fuel, taxi, a cash purchase) and Claude saves it as an expense on the right account,
@@ -104,6 +115,10 @@ email it (the **Email** button fills in the message), and mark it as sent. Where
 tax split (India: CGST + SGST, or IGST), a code per line (HSN/SAC), the place of supply, and a heading such as
 "Tax Invoice"; numbers can follow the financial year (`{fy}` gives `2026-27`). Claude can draft the email for you if it
 has an email connector, but never sends without your OK.
+
+**WhatsApp:** open an issued invoice and click **Share on WhatsApp**. WhatsApp opens with the message written, and the
+customer's chat if their phone number is in Contacts. A link cannot carry a file, so save the PDF first and attach it
+yourself. Nothing is sent until you press send.
 
 ## Getting paid from the invoice
 

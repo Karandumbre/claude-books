@@ -48,7 +48,7 @@ class TransferTest(unittest.TestCase):
         books.save_account(c, "4000", {"name": "Sales", "type": "income"}, "Asha")
         books.save_contact(c, None, {"name": "गुप्ता स्टोर्स", "role": "customer", "tax_id": "27AAAAA0000A1Z5", "country": "IN",
                                      "email": "g@example.in", "address": 'Shop 4, "Main" Road\nPune', "currency": "INR",
-                                     "payment_terms_days": "30", "notes": "'quoted'", "peppol_id": "0106:123"}, "Asha")
+                                     "payment_terms_days": "30", "notes": "'quoted'", "peppol_id": "0106:123", "phone": "+91 98765 43210", "language": "de"}, "Asha")
         books.save_contact(c, None, {"name": "=HYPERLINK(1)", "role": "both", "notes": "-5 is not a formula"}, "Asha")
 
         def add(**d):
@@ -150,9 +150,10 @@ class TransferTest(unittest.TestCase):
         path = self.put("Customer full name,Email,Billing address,City,Phone numbers,Country\n"
                         "acme inc,other@acme.example,1 Road,Pune,555,India\nNew Co,n@new.example,,,,\n")
         out = transfer.import_file(self.conn, path, kind="receivable")
-        self.assertEqual((out["added"]["contacts"], out["contacts_filled_in"], out["columns_not_used"]), (1, 1, ["Phone numbers"]))
+        self.assertEqual((out["added"]["contacts"], out["contacts_filled_in"], out["columns_not_used"]), (1, 1, []))
         acme = next(c for c in books.list_contacts(self.conn) if c["name"] == "Acme Inc")
         self.assertEqual((acme["email"], acme["address"], acme["role"]), ("right@acme.example", "1 Road, Pune", "both"))
+        self.assertIn("Phone: 555", acme["notes"])  # kept, but not a number WhatsApp could use
 
     def test_tally_masters_and_bills(self):
         masters = ('<?xml version="1.0"?>\n<ENVELOPE><BODY><TALLYMESSAGE xmlns:UDF="TallyUDF">'

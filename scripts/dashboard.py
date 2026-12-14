@@ -117,6 +117,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.trial_balance(conn, q.get("to")))
             if m := re.fullmatch(r"/invoices/(\d+)/print", path):
                 return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8")
+            if path == "/languages.json":
+                return self.send(200, {k: {"name": v["name"], "dir": v.get("dir"), "words": v["dashboard"]} for k, v in books.LANGUAGES.items()})
             if path == "/export.zip":
                 return self.send(200, transfer.export_zip(conn, q.get("from"), q.get("to"))[0], "application/zip", download=True)
             if path.startswith("/files/"):

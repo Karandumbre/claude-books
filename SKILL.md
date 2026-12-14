@@ -442,7 +442,11 @@ Read `reference/ledger.md` before drafting journal entries, adding accounts or r
 - Contacts (customers and vendors): `books.py contacts` lists them, `books.py contact 7` shows one with its
   invoices, `books.py contact new name="Fjord Data AS" role=vendor tax_id="NO923609016MVA" country=NO payment_terms_days=30`
   adds one, and `books.py contact 7 email=billing@fjord.example` changes one.
-  Fields: name, role (customer, vendor, both), tax_id, email, address, country, payment_terms_days, currency, notes.
+  Fields: name, role (customer, vendor, both), tax_id, email, phone, language, address, country, payment_terms_days,
+  currency, notes. `phone` needs the country code (+31 6 1234 5678). `language` prints that contact's invoices and quotes
+  in it: `en` or a code in `scripts/languages.json` (now `de`). Set it when the user asks or agrees, not from the country.
+  Line descriptions and notes are printed as written, so write them in that language too when you draft.
+- Sharing on WhatsApp is the person's step: the button is in the dashboard, on an issued invoice.
   Ingest fills in a contact's empty fields from invoices but never overwrites what a person entered.
 - Bank accounts: `books.py bank list company` (ours) or `books.py bank list 7` (a contact's).
   When the user gives you account details, add them with

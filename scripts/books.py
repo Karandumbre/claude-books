@@ -84,7 +84,8 @@ COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "add
                   "peppol_id", "credit_note_prefix", "next_credit_note_no", "debit_note_prefix", "next_debit_note_no")
 CHECK_RESULTS = ("pass", "warn", "fail")
 CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
-                  "payment_terms_days", "currency", "notes", "peppol_id")
+                  "payment_terms_days", "currency", "notes", "peppol_id", "phone", "language")
+LANGUAGES = json.loads(Path(__file__).with_name("languages.json").read_text(encoding="utf-8"))
 BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
 ACCOUNT_TYPES = ("asset", "liability", "equity", "income", "expense")
 CONTROL_ACCOUNTS = ("1100", "1200", "2000", "2100")  # the ledger view posts these itself
@@ -99,7 +100,7 @@ TXN_FIELDS = ("date", "amount", "currency", "counterparty", "counterparty_iban",
 NEW_COLUMNS = {
     "parties": [("role", "TEXT NOT NULL DEFAULT 'vendor' CHECK (role IN ('customer', 'vendor', 'both'))"),
                 ("address", "TEXT"), ("country", "TEXT"), ("payment_terms_days", "INTEGER"),
-                ("currency", "TEXT"), ("notes", "TEXT"), ("peppol_id", "TEXT")],
+                ("currency", "TEXT"), ("notes", "TEXT"), ("peppol_id", "TEXT"), ("phone", "TEXT"), ("language", "TEXT")],
     "invoices": [("side_check", "TEXT"), ("pay_to_account_id", "INTEGER REFERENCES bank_accounts(id)"),
                  ("tax_scenario", "TEXT"), ("issue_state", "TEXT CHECK (issue_state IN ('draft', 'issued'))"),
                  ("sent_at", "TEXT"), ("sent_to", "TEXT"), ("place_of_supply", "TEXT"), ("tax_split", "TEXT"),
@@ -720,6 +721,18 @@ def clean_field(key, value):
         if v and not re.fullmatch(r"\d{4}:[^:]+", v):
             raise ValueError(f"peppol_id: scheme and id like 0106:12345678 or 0192:923609016: {value!r}")
         return v or None
+    if key == "phone":
+        v = re.sub(r"[\s().\-]", "", str(value or ""))
+        if v and not re.fullmatch(r"\+[1-9]\d{6,14}", v):
+            raise ValueError(f"phone: start with the country code, like +31 6 1234 5678: {value!r}")
+        return v or None
+    if key == "language":
+        v = str(value or "").strip().lower()
+        if v in ("", "en"):
+            return None
+        if v not in LANGUAGES:
+            raise ValueError(f"language: one of en, {', '.join(LANGUAGES)}: {value!r}")
+        return v
     if key == "other_names":
         return "\n".join(n.strip() for n in re.split(r"[\n;]", str(value or "")) if n.strip()) or None
     v = str(value or "").strip() or None
@@ -1305,13 +1318,49 @@ def upi_link(upi_id, name, cents, note):
     return f"upi://pay?pa={q(upi_id)}&pn={q(name[:50])}&am={Decimal(cents) / 100:.2f}&cu=INR&tn={q(note)}"
 
 
+def words(language):
+    """Translates the fixed text on what we send; a word without a translation stays English."""
+    known = LANGUAGES.get(language, {}).get("invoice", {})
+    return lambda text: known.get(text, text)
+
+
+def pay_account(conn, i, pay_to):
+    """Our account to print on an invoice: only one a person verified."""
+    return pay_to if pay_to and pay_to["status"] == "verified" else our_bank_account(conn, i["currency"])
+
+
+def share(conn, i, pay_to):
+    """The message to send with an invoice we issued, in the customer's language, and a link that opens it in WhatsApp.
+    None if there is nothing to send. A wa.me link cannot carry a file: the person attaches the PDF."""
+    if i["issue_state"] != "issued" or i["status"] != "approved":
+        return None
+    party = conn.execute("SELECT * FROM parties WHERE id = ?", (i["party_id"],)).fetchone()
+    us, w = (get_company(conn) or {}).get("legal_name") or "", words(party["language"])
+    what = w(DOC_TITLES[i["doc_type"]])
+    money = lambda c: f"{i['currency']} {c / 100:,.2f}"
+    text = [w("Hello,"), "", w("Please find attached {what} {number} from {us} for {amount}.").format(
+        what=what if party["language"] else what.lower(), number=i["number"], us=us, amount=money(i["total_cents"]))]
+    if i["doc_type"] != "credit_note" and i["balance_cents"] > 0:
+        text.append(w("Amount to pay: {amount}").format(amount=money(i["balance_cents"])))
+        if i["due_date"]:
+            text.append(f"{w('Due')}: {i['due_date']}")
+        acct = pay_account(conn, i, pay_to)
+        if acct and acct["upi_id"] and i["currency"] == "INR":
+            text.append(f"UPI: {acct['upi_id']}")
+        if i["payment_url"]:
+            text.append(f"{w('Pay online')}: {i['payment_url']}")
+    text = "\n".join([*text, "", w("Kind regards,"), us])
+    return {"subject": f"{what} {i['number']} · {us}", "text": text, "phone": party["phone"],
+            "whatsapp": f"https://wa.me/{(party['phone'] or '').lstrip('+')}?text={urllib.parse.quote(text)}"}
+
+
 DOC_CSS = """  body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1c1c1a; max-width: 760px; margin: 32px auto; padding: 0 24px; }
   h1 { font-size: 22px; margin: 0 0 4px; } .mut { color: #6a6964; }
   .top { display: flex; justify-content: space-between; gap: 24px; margin-bottom: 28px; }
   table { width: 100%; border-collapse: collapse; margin: 16px 0; }
-  th, td { padding: 6px 8px; border-bottom: 1px solid #dddbd4; text-align: left; vertical-align: top; }
-  th { font-size: 11px; color: #6a6964; } .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .totals { width: 50%; margin-left: auto; } .totals tr:last-child td { font-weight: 700; border-bottom: 2px solid #1c1c1a; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #dddbd4; text-align: start; vertical-align: top; }
+  th { font-size: 11px; color: #6a6964; } .n { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .totals { width: 50%; margin-inline-start: auto; } .totals tr:last-child td { font-weight: 700; border-bottom: 2px solid #1c1c1a; }
   .einv { display: flex; gap: 16px; align-items: center; margin-bottom: 20px; font-size: 12px; } .einv code { word-break: break-all; }
   .banner { border: 2px solid #9a3f16; color: #9a3f16; padding: 8px; text-align: center; font-weight: 700; margin-bottom: 20px; }
   @media print { body { margin: 0 auto; } }
@@ -1321,8 +1370,11 @@ DOC_CSS = """  body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans
 def doc_page(conn, doc, lines, party, title, to, banner="", top="", ref="", until="", bottom="", stored_tax=False):
     """The printed page of an invoice, quote or purchase order. top, ref, until and bottom are HTML; stored_tax shows
     the document's own tax amount instead of working it out from the lines."""
-    co = get_company(conn) or {}
+    co, w = get_company(conn) or {}, words(party["language"])
+    if w(title.capitalize()) != title.capitalize():  # the law may ask for the title as it is, so it stays
+        title += " / " + w(title.capitalize())
     money = lambda c: f"{doc['currency']} {c / 100:,.2f}"
+    on = lambda name, base: esc(w("{tax} on {amount}").format(tax=name, amount=money(base)))
     rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"],
              l["unit"]) for l in lines]
     rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
@@ -1332,32 +1384,32 @@ def doc_page(conn, doc, lines, party, title, to, banner="", top="", ref="", unti
         f"<tr><td>{esc(r[0])}</td>{f'<td>{esc(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}{' ' + esc(r[6]) if r[6] else ''}</td>"
         f"<td class=n>{'' if r[2] is None else money(r[2])}</td>"
         f"<td class=n>{'' if r[4] is None else f'{r[4]:g}%'}</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
-    tax_html = f"<tr><td>Tax</td><td class=n>{money(doc['tax_cents'])}</td></tr>" if stored_tax else "".join(
-        "".join(f"<tr><td>{esc(name)} {part_rate:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>"
+    tax_html = f"<tr><td>{esc(w('Tax'))}</td><td class=n>{money(doc['tax_cents'])}</td></tr>" if stored_tax else "".join(
+        "".join(f"<tr><td>{on(f'{name} {part_rate:g}%', g[0])}</td><td class=n>{money(t)}</td></tr>"
                 for name, part_rate, t in g[2]) if g[2] else
-        f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
+        f"<tr><td>{on(f"{w('Tax')} {rate:g}%", g[0])}</td><td class=n>{money(g[1])}</td></tr>"
         for rate, g in sorted(tax_by_rate(rows, split).items()))
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(doc['number'])}</title>
+    return f"""<!doctype html><html lang="{esc(party['language'] or 'en')}" dir="{LANGUAGES.get(party['language'], {}).get('dir', 'ltr')}"><head><meta charset="utf-8"><title>{esc(doc['number'])}</title>
 <style>
 {DOC_CSS}</style></head><body>
 {f'<div class="banner">{esc(banner)}</div>' if banner else ''}
 {top}
 <div class="top">
   <div><h1>{esc(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
-    {f"<div>VAT / tax ID: {esc(co['tax_id'])}</div>" if co.get('tax_id') else ''}
-    {f"<div>Registration: {esc(co['registration_no'])}</div>" if co.get('registration_no') else ''}
+    {f"<div>{esc(w('VAT / tax ID'))}: {esc(co['tax_id'])}</div>" if co.get('tax_id') else ''}
+    {f"<div>{esc(w('Registration'))}: {esc(co['registration_no'])}</div>" if co.get('registration_no') else ''}
     {f"<div>{esc(co['email'])}</div>" if co.get('email') else ''}</div>
-  <div style="text-align:right"><h1>{esc(title)}</h1><div><strong>{esc(doc['number'])}</strong></div>
+  <div style="text-align:end"><h1>{esc(title)}</h1><div><strong>{esc(doc['number'])}</strong></div>
     {ref}
-    <div>Date: {esc(doc['issue_date'])}</div>{until}
-    {f"<div>Place of supply: {esc(doc['place_of_supply'])}</div>" if doc['place_of_supply'] else ''}</div>
+    <div>{esc(w('Date'))}: {esc(doc['issue_date'])}</div>{until}
+    {f"<div>{esc(w('Place of supply'))}: {esc(doc['place_of_supply'])}</div>" if doc['place_of_supply'] else ''}</div>
 </div>
-<div><span class="mut">{to}</span><br><strong>{esc(party['name'])}</strong><br>{br(party['address'])}
-  {f"<br>VAT / tax ID: {esc(party['tax_id'])}" if party['tax_id'] else ''}</div>
-<table><thead><tr><th>Description</th>{f"<th>{esc(rules.get('item_code_name') or 'Code')}</th>" if has_code else ''}<th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
+<div><span class="mut">{esc(w(to))}</span><br><strong>{esc(party['name'])}</strong><br>{br(party['address'])}
+  {f"<br>{esc(w('VAT / tax ID'))}: {esc(party['tax_id'])}" if party['tax_id'] else ''}</div>
+<table><thead><tr><th>{esc(w('Description'))}</th>{f"<th>{esc(rules.get('item_code_name') or w('Code'))}</th>" if has_code else ''}<th class=n>{esc(w('Qty'))}</th><th class=n>{esc(w('Unit price'))}</th><th class=n>{esc(w('Tax'))}</th><th class=n>{esc(w('Amount'))}</th></tr></thead>
 <tbody>{lines_html}</tbody></table>
-<table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(doc['subtotal_cents'])}</td></tr>{tax_html}
-<tr><td>Total</td><td class=n>{money(doc['total_cents'])}</td></tr></tbody></table>
+<table class="totals"><tbody><tr><td>{esc(w('Subtotal'))}</td><td class=n>{money(doc['subtotal_cents'])}</td></tr>{tax_html}
+<tr><td>{esc(w('Total'))}</td><td class=n>{money(doc['total_cents'])}</td></tr></tbody></table>
 {f"<p>{br(doc['notes'])}</p>" if doc['notes'] else ''}
 {bottom}
 </body></html>"""
@@ -1379,7 +1431,8 @@ def render_invoice(conn, inv_id):
         raise ValueError("only invoices you send can be rendered")
     co = get_company(conn) or {}
     rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
-    acct = d["pay_to"] if d["pay_to"] and d["pay_to"]["status"] == "verified" else our_bank_account(conn, i["currency"])
+    party = get_contact(conn, i["party_id"])["contact"]
+    acct, w = pay_account(conn, i, d["pay_to"]), words(party["language"])
     ei = json.loads(i["e_invoice"]) if i["e_invoice"] else {}
     irn_qr = ei.get("qr_image") if str(ei.get("qr_image", "")).startswith("data:image/") else None
     ei_html = (f"""<div class="einv">{f'<img src="{esc(irn_qr)}" alt="Signed QR code" width="140" height="140">' if irn_qr else ''}
@@ -1394,20 +1447,20 @@ def render_invoice(conn, inv_id):
         acct = None  # nothing to pay
     banner = (f"DRAFT: not a valid {DOC_TITLES[i['doc_type']].lower()}" if i["issue_state"] == "draft"
               else "VOID" if i["status"] == "rejected" else "")
-    pay_html = (f"<p><strong>Payment</strong><br>{esc(acct['account_holder'] or co.get('legal_name'))}<br>"
+    pay_html = (f"<p><strong>{esc(w('Payment'))}</strong><br>{esc(acct['account_holder'] or co.get('legal_name'))}<br>"
                 f"{'IBAN ' + esc(acct['iban']) if acct['iban'] else esc(acct['account_number']) + ' ' + esc(acct['bank_code'])}"
                 f"{'<br>BIC ' + esc(acct['bic']) if acct['bic'] else ''}{'<br>' + esc(acct['bank_name']) if acct['bank_name'] else ''}"
-                f"<br>Reference: {esc(i['number'])}</p>") if acct else ""
+                f"<br>{esc(w('Reference'))}: {esc(i['number'])}</p>") if acct else ""
     if i["issue_state"] == "issued" and i["status"] == "approved" and i["doc_type"] != "credit_note" and i["balance_cents"] > 0:
         if acct and acct["upi_id"] and i["currency"] == "INR":
             link = upi_link(acct["upi_id"], acct["account_holder"] or co.get("legal_name") or "", i["balance_cents"], i["number"])
-            pay_html += (f"""<div class="einv">{qr.svg(link, "UPI payment QR code")}<div><strong>Scan to pay with any UPI app</strong>"""
-                         f"<br>INR {i['balance_cents'] / 100:,.2f} to {esc(acct['upi_id'])}</div></div>")
+            pay_html += (f"""<div class="einv">{qr.svg(link, "UPI payment QR code")}<div><strong>{esc(w('Scan to pay with any UPI app'))}</strong>"""
+                         f"<br>INR {i['balance_cents'] / 100:,.2f} · {esc(acct['upi_id'])}</div></div>")
         if i["payment_url"]:
-            pay_html += f"""<p><strong>Pay online</strong><br><a href="{esc(i['payment_url'])}">{esc(i['payment_url'])}</a></p>"""
-    ref = f"<div>For invoice {esc(d['original']['number'])} of {esc(d['original']['issue_date'])}</div>" if d["original"] else ""
-    return doc_page(conn, i, d["lines"], get_contact(conn, i["party_id"])["contact"], title, "Bill to", banner, ei_html, ref,
-                    f"<div>Due: {esc(i['due_date'])}</div>" if i["due_date"] else "", pay_html,
+            pay_html += f"""<p><strong>{esc(w('Pay online'))}</strong><br><a href="{esc(i['payment_url'])}">{esc(i['payment_url'])}</a></p>"""
+    ref = f"<div>{esc(w('For invoice'))}: {esc(d['original']['number'])} · {esc(d['original']['issue_date'])}</div>" if d["original"] else ""
+    return doc_page(conn, i, d["lines"], party, title, "Bill to", banner, ei_html, ref,
+                    f"<div>{esc(w('Due'))}: {esc(i['due_date'])}</div>" if i["due_date"] else "", pay_html,
                     stored_tax=not d["lines"] or i["issue_state"] is None)  # recorded from elsewhere: keep its tax
 
 
@@ -2526,7 +2579,8 @@ def reminder(conn, row):
     last = conn.execute("SELECT at, detail FROM audit_log WHERE invoice_id = ? AND action = ? ORDER BY id DESC LIMIT 1",
                         (row["id"], REMINDER_SENT)).fetchone()
     still = "" if row["balance_cents"] == row["total_cents"] else f" {money(row['balance_cents'])} of it is still open."
-    return {"to": row["sent_to"] or row["party_email"],
+    sent_to = row["sent_to"] if "@" in (row["sent_to"] or "") else None  # it may have gone by WhatsApp, to a number
+    return {"to": sent_to or row["party_email"],
             "subject": f"Reminder: {what} {row['number']}" + (f" from {us}" if us else ""),
             "body": f"Hello,\n\nThis is a friendly reminder that {what} {row['number']} of {row['issue_date']} for "
                     f"{money(row['total_cents'])} was due on {row['due_date']}, {days} day{'s' if days > 1 else ''} ago.{still}\n\n"
@@ -2729,10 +2783,11 @@ def render_order(conn, order_id):
     """A printable HTML page of a quote or purchase order."""
     d = get_order(conn, order_id)
     o = d["order"]
-    quote = o["kind"] == "quote"
-    until = (f"<div>{'Valid until' if quote else 'Deliver by'}: {esc(o['valid_until'])}</div>" if o["valid_until"] else "")
-    ask = "" if quote else f"<p>Please put our order number <strong>{esc(o['number'])}</strong> on your invoice.</p>"
-    return doc_page(conn, o, d["lines"], get_contact(conn, o["party_id"])["contact"], ORDER_KINDS[o["kind"]]["title"],
+    quote, party = o["kind"] == "quote", get_contact(conn, o["party_id"])["contact"]
+    w = words(party["language"])
+    until = (f"<div>{esc(w('Valid until' if quote else 'Deliver by'))}: {esc(o['valid_until'])}</div>" if o["valid_until"] else "")
+    ask = "" if quote else f"<p>{esc(w('Please put our order number on your invoice'))}: <strong>{esc(o['number'])}</strong></p>"
+    return doc_page(conn, o, d["lines"], party, ORDER_KINDS[o["kind"]]["title"],
                     "To" if quote else "Supplier", "DECLINED" if o["status"] == "declined" else "", until=until, bottom=ask)
 
 
@@ -2747,9 +2802,12 @@ def get_row(conn, inv_id):
 
 def get_invoice(conn, inv_id):
     q = lambda sql: [dict(r) for r in conn.execute(sql, (inv_id,))]
+    row = get_row(conn, inv_id)
+    pay_to = get_bank_account(conn, row["pay_to_account_id"]) if row["pay_to_account_id"] else None
     return {
-        "invoice": (row := get_row(conn, inv_id)),
-        "pay_to": get_bank_account(conn, row["pay_to_account_id"]) if row["pay_to_account_id"] else None,
+        "invoice": row,
+        "pay_to": pay_to,
+        "share": share(conn, row, pay_to),
         "lines": q("SELECT * FROM line_items WHERE invoice_id = ? ORDER BY id"),
         "checks": q("SELECT * FROM invoice_checks WHERE invoice_id = ? ORDER BY result = 'pass', result = 'warn', id"),
         "payments": q("SELECT * FROM payments WHERE invoice_id = ? ORDER BY paid_on, id"),
