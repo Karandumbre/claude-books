@@ -23,6 +23,10 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py peppol ID [--buyer-reference PO] [--delivery-date D]   (Peppol BIS 3.0 UBL XML of an issued invoice)
   books.py ublimport FILE   (a vendor's UBL e-invoice straight into Review, no reading needed)
   books.py einvoice ID irn=... ack_no=... ack_date=... signed_qr=... qr_image=qr.png [ewb_no=... ...]
+  books.py recurring [list] | recurring add invoice.json | recurring run | recurring pause|resume ID
+  books.py reminders   (overdue customer invoices, each with a reminder email)    books.py reminded ID --to EMAIL
+  books.py order order.json | orders [--all] | ordershow ID | orderrender ID     (quotes and purchase orders)
+  books.py orderstatus ID sent|accepted|declined|closed [--to EMAIL] | quoteinvoice ID   (draft from a quote)
   books.py statement ACCOUNT_ID statement.json   (import bank statement lines for one of your accounts)
   books.py txns [--all]                          (unmatched lines, each with suggested invoices)
   books.py match TXN_ID INVOICE_ID [--amount]    (record the line as payment of the invoice)
@@ -39,6 +43,7 @@ Database path: --db, else $BOOKS_DB, else ./books/books.db
 """
 import argparse
 import base64
+import calendar
 import xml.etree.ElementTree as ET
 import datetime
 import html
@@ -67,6 +72,8 @@ ORDER_KINDS = {"quote": {"role": "customer", "side": "receivable", "prefix": "Q-
 ORDER_STATUSES = ("open", "sent", "accepted", "declined", "closed")
 PO_RULE = "purchase order"  # the check a bill gets from matching its purchase order; tax checks leave it alone
 DUP_RULE = "possible duplicate"  # the check an invoice gets when it looks like one already in the books
+EVERY_MONTHS = {"month": 1, "quarter": 3, "year": 12}  # recurring invoices; "week" is counted in days
+REMINDER_SENT = "reminder sent"  # log entry; reminder() reads the last one back
 FILING_MATCHED = "supplier filing matched"  # log entry naming the filing; write_checks reads it back
 DOC_TITLES = {"invoice": "Invoice", "credit_note": "Credit note", "debit_note": "Debit note"}
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
@@ -1047,9 +1054,8 @@ def store_lines(conn, inv_id, rows):
     return subtotal + tax
 
 
-def create_draft(conn, data, actor="claude"):
-    """Draft an invoice to a customer. It gets its number when a person issues it."""
-    actor = to_actor(actor)
+def clean_draft(conn, data):
+    """Validate a draft invoice. Returns the values insert_draft saves."""
     company = get_company(conn)
     if not company:
         raise ValueError("set up the company profile first (books.py company legal_name=...)")
@@ -1101,19 +1107,32 @@ def create_draft(conn, data, actor="claude"):
     reverse = check(lambda: to_flag(data.get("reverse_charge"), "reverse_charge")) or 0
     if errors:
         raise ValueError("draft not saved:\n  " + "\n  ".join(errors))
+    return {"customer": {"name": contact["name"]} if contact else customer, "rows": rows, "checks": tax_checks,
+            "header": {"issue_date": issue_date, "due_date": due_date, "currency": currency, "notes": notes,
+                       "tax_scenario": scenario, "place_of_supply": place,
+                       "tax_split": json.dumps(split) if split else None, "reverse_charge": reverse,
+                       "doc_type": doc_type, "original_id": original and original["id"]}}
+
+
+def insert_draft(conn, d, actor):
+    """Save what clean_draft returned. Call inside a transaction."""
+    h = {"party_id": upsert_party(conn, d["customer"], "receivable"), "number": f"DRAFT-{os.urandom(6).hex()}", **d["header"]}
+    inv_id = conn.execute(
+        f"""INSERT INTO invoices(kind, issue_state, subtotal_cents, total_cents, {', '.join(h)})
+            VALUES ('receivable', 'draft', 0, 0, {', '.join('?' * len(h))})""", tuple(h.values())).lastrowid
+    conn.execute("UPDATE invoices SET number = ? WHERE id = ?", (f"DRAFT-{inv_id}", inv_id))
+    total = store_lines(conn, inv_id, d["rows"])
+    write_checks(conn, inv_id, d["checks"], h["tax_scenario"])
+    log(conn, actor, inv_id, "draft created", {"total_cents": total})
+    return inv_id
+
+
+def create_draft(conn, data, actor="claude"):
+    """Draft an invoice to a customer. It gets its number when a person issues it."""
+    actor = to_actor(actor)
+    d = clean_draft(conn, data)
     with conn:
-        pid = upsert_party(conn, {"name": contact["name"]} if contact else customer, "receivable")
-        inv_id = conn.execute(
-            """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency, subtotal_cents,
-                 tax_cents, total_cents, notes, issue_state, tax_scenario, place_of_supply, tax_split, reverse_charge,
-                 doc_type, original_id)
-               VALUES ('receivable', ?, ?, ?, ?, ?, 0, 0, 0, ?, 'draft', ?, ?, ?, ?, ?, ?)""",
-            (pid, f"DRAFT-{os.urandom(6).hex()}", issue_date, due_date, currency, notes, scenario, place,
-             json.dumps(split) if split else None, reverse, doc_type, original and original["id"])).lastrowid
-        conn.execute("UPDATE invoices SET number = ? WHERE id = ?", (f"DRAFT-{inv_id}", inv_id))
-        total = store_lines(conn, inv_id, rows)
-        write_checks(conn, inv_id, tax_checks, scenario)
-        log(conn, actor, inv_id, "draft created", {"total_cents": total})
+        inv_id = insert_draft(conn, d, actor)
     return get_row(conn, inv_id)
 
 
@@ -2274,6 +2293,153 @@ def match_filings(conn, data, start, end, source, actor="claude"):
     return {"source": source, "from": start, "to": end, **out}
 
 
+# ---------- recurring invoices ----------
+
+def next_occurrence(start, every, after):
+    """The first date of the schedule that is later than `after`."""
+    k = 0
+    while True:
+        if every == "week":
+            day = start + datetime.timedelta(weeks=k)
+        else:
+            m = start.month - 1 + k * EVERY_MONTHS[every]
+            year, month = start.year + m // 12, m % 12 + 1
+            day = datetime.date(year, month, min(start.day, calendar.monthrange(year, month)[1]))
+        if day > after:
+            return day
+        k += 1
+
+
+def create_recurring(conn, data, actor="claude"):
+    """Save an invoice to draft again every week, month, quarter or year."""
+    actor = to_actor(actor)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    data = dict(data)
+    every = data.pop("every", None)
+    if every not in ("week", *EVERY_MONTHS):
+        raise ValueError(f"every: one of week, {', '.join(EVERY_MONTHS)}")
+    start, until = to_date(data.pop("start", None), "start"), to_date(data.pop("until", None), "until")
+    if not start:
+        raise ValueError("start: the date of the first invoice, YYYY-MM-DD")
+    if start < str(datetime.date.today() - datetime.timedelta(days=366)):  # each missed date becomes a draft
+        raise ValueError("start: more than a year ago, check the year")
+    if until and until < start:
+        raise ValueError("until: before start")
+    if fixed := [k for k in ("issue_date", "due_date", "doc_type", "original_id", "checks") if data.get(k)]:
+        raise ValueError(f"leave out {', '.join(fixed)}: each draft gets its own (due date: from the customer's payment terms)")
+    if not isinstance(data.get("customer"), dict) or not data["customer"].get("id"):
+        raise ValueError('customer: {"id": contact id}; add a new customer as a contact first')
+    data["currency"] = clean_draft(conn, data)["header"]["currency"]  # fixed now: the prices are in it
+    with conn:
+        rec_id = conn.execute("INSERT INTO recurring(party_id, every, start_date, next_date, until, draft) VALUES (?,?,?,?,?,?)",
+                              (int(data["customer"]["id"]), every, start, start, until, json.dumps(data))).lastrowid
+        log(conn, actor, None, "recurring invoice created", {"recurring_id": rec_id, "every": every, "start": start, "until": until})
+    return get_recurring(conn, rec_id)
+
+
+def list_recurring(conn):
+    out = []
+    for r in conn.execute("""SELECT r.*, p.name AS party FROM recurring r JOIN parties p ON p.id = r.party_id
+                             ORDER BY r.paused, r.next_date, r.id"""):
+        d = json.loads(r["draft"])
+        rows = price_lines(d["lines"])
+        tax = sum(g[1] for g in tax_by_rate(rows, clean_split(d.get("tax_split"))).values())
+        state = "ended" if r["until"] and r["next_date"] > r["until"] else "paused" if r["paused"] else "active"
+        out.append({**dict(r), "draft": d, "currency": d["currency"], "total_cents": sum(l[3] for l in rows) + tax, "state": state})
+    return out
+
+
+def get_recurring(conn, rec_id):
+    for r in list_recurring(conn):
+        if r["id"] == rec_id:
+            return r
+    raise LookupError(f"no recurring invoice {rec_id}")
+
+
+def pause_recurring(conn, rec_id, paused, actor):
+    """Stop or restart the drafts. Dates that passed while paused are skipped."""
+    actor = to_actor(actor)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        r = get_recurring(conn, rec_id)
+        if bool(r["paused"]) != bool(paused):
+            day = r["next_date"] if paused else str(max(
+                datetime.date.fromisoformat(r["next_date"]),
+                next_occurrence(datetime.date.fromisoformat(r["start_date"]), r["every"],
+                                datetime.date.today() - datetime.timedelta(days=1))))
+            conn.execute("UPDATE recurring SET paused = ?, next_date = ? WHERE id = ?", (int(bool(paused)), day, rec_id))
+            log(conn, actor, None, "recurring invoice " + ("paused" if paused else "resumed"),
+                {"recurring_id": rec_id, "party": r["party"], "next_date": day})
+    return get_recurring(conn, rec_id)
+
+
+def run_recurring(conn, actor="claude"):
+    """Make a draft for every date that has come, missed ones included. Running it twice makes nothing twice."""
+    actor, today = to_actor(actor), str(datetime.date.today())
+    due = """SELECT * FROM recurring WHERE NOT paused AND next_date <= ? AND (until IS NULL OR next_date <= until)"""
+    made, errors = [], []
+    for rec_id in [r["id"] for r in conn.execute(due + " ORDER BY id", (today,)).fetchall()]:
+        try:
+            while True:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")  # lock, then look again: the dashboard and Claude may both run this
+                    r = conn.execute(due + " AND id = ?", (today, rec_id)).fetchone()
+                    if not r:
+                        break
+                    day = datetime.date.fromisoformat(r["next_date"])
+                    fill = lambda s: str(s or "").replace("{month}", calendar.month_name[day.month]).replace(
+                        "{year}", str(day.year)).replace("{date}", str(day))
+                    data = json.loads(r["draft"])
+                    data |= {"issue_date": str(day), "notes": fill(data.get("notes")),
+                             "lines": [{**l, "description": fill(l["description"])} for l in data["lines"]]}
+                    inv_id = insert_draft(conn, clean_draft(conn, data), actor)
+                    conn.execute("UPDATE recurring SET next_date = ? WHERE id = ?",
+                                 (str(next_occurrence(datetime.date.fromisoformat(r["start_date"]), r["every"], day)), rec_id))
+                    log(conn, actor, inv_id, "drafted from recurring invoice", {"recurring_id": rec_id, "date": str(day)})
+                made.append(inv_id)
+        except (ValueError, LookupError) as e:  # one that fails does not stop the others
+            errors.append({"recurring_id": rec_id, "error": str(e)})
+    return {"drafts": [get_row(conn, i) for i in made], "errors": errors}
+
+
+# ---------- payment reminders ----------
+
+def reminder(conn, row):
+    """A reminder email to check and send yourself, for a customer invoice that is overdue. None if it is not."""
+    if row["kind"] != "receivable" or row["status"] != "approved" or not row["days_overdue"]:
+        return None
+    money = lambda c: f"{row['currency']} {Decimal(c) / 100:,.2f}"
+    what, days = DOC_TITLES[row["doc_type"]].lower(), row["days_overdue"]
+    us = (get_company(conn) or {}).get("legal_name") or ""
+    last = conn.execute("SELECT at, detail FROM audit_log WHERE invoice_id = ? AND action = ? ORDER BY id DESC LIMIT 1",
+                        (row["id"], REMINDER_SENT)).fetchone()
+    still = "" if row["balance_cents"] == row["total_cents"] else f" {money(row['balance_cents'])} of it is still open."
+    return {"to": row["sent_to"] or row["party_email"],
+            "subject": f"Reminder: {what} {row['number']}" + (f" from {us}" if us else ""),
+            "body": f"Hello,\n\nThis is a friendly reminder that {what} {row['number']} of {row['issue_date']} for "
+                    f"{money(row['total_cents'])} was due on {row['due_date']}, {days} day{'s' if days > 1 else ''} ago.{still}\n\n"
+                    f"Could you please pay it using the payment details on the {what}, or let us know if something is "
+                    f"wrong with it? If you have already paid, please ignore this message.\n\nKind regards,\n{us}",
+            "last_sent": {"at": last["at"], **json.loads(last["detail"])} if last else None}
+
+
+def list_reminders(conn):
+    return [{"id": r["id"], "party": r["party"], "number": r["number"], "days_overdue": r["days_overdue"], **reminder(conn, r)}
+            for r in list_invoices(conn, "approved", "receivable", open_only=True) if r["days_overdue"]]
+
+
+def mark_reminded(conn, inv_id, to, actor):
+    actor, to = to_actor(actor), str(to or "").strip()
+    if not reminder(conn, get_row(conn, inv_id)):
+        raise ValueError("only an overdue customer invoice needs a reminder")
+    if not to:
+        raise ValueError("to: who it was sent to")
+    with conn:
+        log(conn, actor, inv_id, REMINDER_SENT, {"to": to})
+    return get_invoice(conn, inv_id)
+
+
 # ---------- quotes and purchase orders ----------
 
 def create_order(conn, data, actor="claude"):
@@ -2365,25 +2531,27 @@ def set_order_status(conn, order_id, status, actor, to=None):
 
 def invoice_from_quote(conn, order_id, actor="claude"):
     """A draft invoice with the quote's customer, lines and tax. A person still issues it."""
+    actor = to_actor(actor)
     d = get_order(conn, order_id)
     o = d["order"]
     if o["kind"] != "quote":
         raise ValueError("only a quote becomes an invoice; a purchase order is matched against the vendor's bill")
     if o["status"] in ("declined", "closed"):
         raise ValueError(f"the quote is {o['status']}")
-    draft = create_draft(conn, {
+    draft = clean_draft(conn, {
         "customer": {"id": o["party_id"]}, "currency": o["currency"], "place_of_supply": o["place_of_supply"],
         "tax_split": json.loads(o["tax_split"]) if o["tax_split"] else None,
         "notes": f"As quoted in {o['number']}." + (f"\n{o['notes']}" if o["notes"] else ""),
         "lines": [{"description": l["description"], "quantity": l["quantity"],
                    "unit_price": Decimal(l["unit_price_cents"]) / 100, "tax_rate": l["tax_rate"], "code": l["item_code"],
-                   "unit": l["unit"]} for l in d["lines"]]}, actor)
+                   "unit": l["unit"]} for l in d["lines"]]})
     with conn:
-        conn.execute("UPDATE invoices SET order_id = ? WHERE id = ?", (order_id, draft["id"]))
+        inv_id = insert_draft(conn, draft, actor)
+        conn.execute("UPDATE invoices SET order_id = ? WHERE id = ?", (order_id, inv_id))
         if o["status"] in ("open", "sent"):  # invoicing it means the customer accepted
             conn.execute("UPDATE orders SET status = 'accepted' WHERE id = ?", (order_id,))
-        log(conn, to_actor(actor), draft["id"], "drafted from quote", {"order_id": order_id, "number": o["number"]})
-    return get_invoice(conn, draft["id"])
+        log(conn, actor, inv_id, "drafted from quote", {"order_id": order_id, "number": o["number"]})
+    return get_invoice(conn, inv_id)
 
 
 def link_po(conn, inv_id, po_number):
@@ -2475,6 +2643,7 @@ def get_invoice(conn, inv_id):
         "checks": q("SELECT * FROM invoice_checks WHERE invoice_id = ? ORDER BY result = 'pass', result = 'warn', id"),
         "payments": q("SELECT * FROM payments WHERE invoice_id = ? ORDER BY paid_on, id"),
         "history": q("SELECT * FROM audit_log WHERE invoice_id = ? ORDER BY id DESC"),
+        "reminder": reminder(conn, row),
         "original": (dict(conn.execute("SELECT id, number, issue_date, total_cents FROM invoices WHERE id = ?",
                                        (row["original_id"],)).fetchone()) if row["original_id"] else None),
         "notes_against": q("""SELECT id, doc_type, number, issue_date, total_cents, status FROM invoices
@@ -2591,6 +2760,11 @@ def main(argv=None):
     p = sub.add_parser("ublimport"); p.add_argument("file", help="UBL invoice XML from a vendor")
     p = sub.add_parser("einvoice"); p.add_argument("id", type=int); p.add_argument("changes", nargs="+", help="field=value")
     p = sub.add_parser("sent"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
+    p = sub.add_parser("recurring", help="invoices to draft again every week, month, quarter or year")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "add", "run", "pause", "resume"])
+    p.add_argument("arg", nargs="?", help="add: JSON file, or -; pause and resume: id")
+    sub.add_parser("reminders", help="overdue customer invoices with a reminder email to send yourself")
+    p = sub.add_parser("reminded"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
     p = sub.add_parser("order", help="create a quote or purchase order"); p.add_argument("file", help="JSON, or -")
     p = sub.add_parser("orders"); p.add_argument("--all", action="store_true", help="include declined and closed")
     p = sub.add_parser("ordershow"); p.add_argument("id", type=int)
@@ -2661,6 +2835,21 @@ def main(argv=None):
                 out = add_payment(conn, a.id, a.amount, a.date, a.method, a.reference, a.actor)
             elif a.cmd == "backup":
                 out = {"backup": str(backup(conn, db, a.folder))}
+            elif a.cmd == "recurring":
+                if a.action in ("add", "pause", "resume") and not a.arg:
+                    raise ValueError(f"recurring {a.action}: give " + ("a JSON file, or -" if a.action == "add" else "an id"))
+                if a.action == "add":
+                    out = create_recurring(conn, json.loads(read_input(a.arg)), a.actor)
+                elif a.action == "run":
+                    out = run_recurring(conn, a.actor)
+                elif a.action == "list":
+                    out = list_recurring(conn)
+                else:
+                    out = pause_recurring(conn, int(a.arg), a.action == "pause", a.actor)
+            elif a.cmd == "reminders":
+                out = list_reminders(conn)
+            elif a.cmd == "reminded":
+                out = mark_reminded(conn, a.id, a.to, a.actor)
             elif a.cmd == "summary":
                 out = summary(conn)
             elif a.cmd == "company":

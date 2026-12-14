@@ -69,6 +69,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def route(conn):
             if path == "/":
+                books.run_recurring(conn, "schedule")  # opening the dashboard makes the drafts that are due
                 return self.send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
             if path == "/api/invoices":
                 return self.send(200, books.list_invoices(conn, q.get("status"), q.get("kind"), q.get("open") == "1"))
@@ -89,6 +90,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bank-accounts":  # ?party=ID for a contact, none for our company
                 party = q.get("party")
                 return self.send(200, books.list_bank_accounts(conn, int(party) if party and party.isdigit() else None))
+            if path == "/api/recurring":
+                return self.send(200, books.list_recurring(conn))
             if path == "/api/orders":
                 return self.send(200, books.list_orders(conn))
             if m := re.fullmatch(r"/api/orders/(\d+)", path):
@@ -176,6 +179,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.issue_invoice(conn, int(m[1]), actor))
             if m := re.fullmatch(r"/api/invoices/(\d+)/sent", path):
                 return self.send(200, books.mark_sent(conn, int(m[1]), body.get("to"), actor))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/reminded", path):
+                return self.send(200, books.mark_reminded(conn, int(m[1]), body.get("to"), actor))
+            if m := re.fullmatch(r"/api/recurring/(\d+)/(pause|resume)", path):
+                return self.send(200, books.pause_recurring(conn, int(m[1]), m[2] == "pause", actor))
             if m := re.fullmatch(r"/api/orders/(\d+)/status", path):
                 return self.send(200, books.set_order_status(conn, int(m[1]), body.get("status"), actor, body.get("to")))
             if m := re.fullmatch(r"/api/orders/(\d+)/invoice", path):

@@ -799,6 +799,28 @@ class DashboardTest(unittest.TestCase):
         code, body = self.req(f"/api/orders/{o['id']}/invoice", {"actor": "Priya"})
         self.assertEqual((code, json.loads(body)["invoice"]["order_id"]), (200, o["id"]))
 
+    def test_recurring_and_reminder_api(self):
+        with contextlib.closing(books.connect(self.db)) as conn:
+            cid = books.save_contact(conn, None, {"name": "Rent Co", "role": "customer"}, "Priya")["contact"]["id"]
+            rec = books.create_recurring(conn, {"customer": {"id": cid}, "every": "year", "start": str(datetime.date.today()),
+                                                "lines": [{"description": "Rent {year}", "unit_price": "5"}]})
+        drafts = lambda: [i for i in json.loads(self.req("/api/invoices?status=needs_review")[1]) if i["party"] == "Rent Co"]
+        self.assertEqual(drafts(), [])
+        self.assertEqual((self.req("/")[0], self.req("/")[0]), (200, 200))  # opening the page drafts it, once
+        [draft] = drafts()
+        path = f"/api/recurring/{rec['id']}/"
+        self.assertEqual(self.req(path + "pause", {"actor": "claude"})[0], 400)
+        self.assertEqual(json.loads(self.req(path + "pause", {"actor": "Priya"})[1])["state"], "paused")
+        self.assertEqual(json.loads(self.req(path + "resume", {"actor": "Priya"})[1])["state"], "active")
+        self.assertEqual(len(json.loads(self.req("/api/recurring")[1])), 1)
+        self.assertEqual(self.req(f"/api/invoices/{draft['id']}/issue", {"actor": "Priya"})[0], 200)
+        path = f"/api/invoices/{draft['id']}/reminded"
+        self.assertEqual(self.req(path, {"to": "a@b.c", "actor": "Priya"})[0], 400)  # not overdue
+        with contextlib.closing(books.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE invoices SET due_date = '2026-01-01' WHERE id = ?", (draft["id"],))
+        code, body = self.req(path, {"to": "a@b.c", "actor": "Priya"})
+        self.assertEqual((code, json.loads(body)["reminder"]["last_sent"]["to"]), (200, "a@b.c"))
+
     def test_approve_needs_a_real_name_and_json(self):
         path = f"/api/invoices/{self.inv['id']}/status"
         self.assertEqual(self.req(path, {"status": "approved", "actor": "claude"})[0], 400)
@@ -1006,6 +1028,98 @@ class CreditNoteTest(unittest.TestCase):
         cash = {(m["kind"]): m["paid_cents"] for m in books.summary(self.conn)["monthly_cash"]}
         self.assertEqual(cash["payable"], -11800)
         self.assertEqual(sum(r["amount_cents"] for r in books.ledger_entries(self.conn)), 0)
+
+
+class RecurringTest(unittest.TestCase):
+    setUp, tearDown, customer = BooksTest.setUp, BooksTest.tearDown, BooksTest.customer
+
+    def add(self, **extra):
+        return books.create_recurring(self.conn, {
+            "customer": extra.pop("customer", None) or {"id": self.customer()["id"]}, "every": "month", "start": str(self.months_ago(2)),
+            "lines": [{"description": "Rent {month} {year}", "unit_price": "500", "tax_rate": "21"}], **extra})
+
+    def months_ago(self, n):
+        day = datetime.date.today().replace(day=1)
+        for _ in range(n):
+            day = (day - datetime.timedelta(days=1)).replace(day=1)
+        return day
+
+    def test_schedule_keeps_the_day_it_started_on(self):
+        d, seen = datetime.date(2027, 1, 31), []
+        for _ in range(3):
+            d = books.next_occurrence(datetime.date(2027, 1, 31), "month", d)
+            seen.append(str(d))
+        self.assertEqual(seen, ["2027-02-28", "2027-03-31", "2027-04-30"])
+        nxt = lambda *a: str(books.next_occurrence(datetime.date(*a[:3]), a[3], datetime.date(*a[:3])))
+        self.assertEqual(nxt(2026, 11, 30, "quarter"), "2027-02-28")
+        self.assertEqual(nxt(2028, 2, 29, "year"), "2029-02-28")
+        self.assertEqual(nxt(2026, 12, 28, "week"), "2027-01-04")
+
+    def test_due_dates_become_drafts_once(self):
+        rec = self.add()
+        self.assertEqual((rec["total_cents"], rec["currency"], rec["state"]), (60500, "EUR", "active"))
+        drafts = books.run_recurring(self.conn)["drafts"]
+        self.assertEqual([d["issue_date"] for d in drafts], [str(self.months_ago(n)) for n in (2, 1, 0)])
+        self.assertEqual({(d["issue_state"], d["status"], d["total_cents"]) for d in drafts}, {("draft", "needs_review", 60500)})
+        line = books.get_invoice(self.conn, drafts[0]["id"])["lines"][0]["description"]
+        self.assertEqual(line, f"Rent {self.months_ago(2):%B %Y}")
+        self.assertEqual(books.run_recurring(self.conn), {"drafts": [], "errors": []})
+        self.assertGreater(books.get_recurring(self.conn, rec["id"])["next_date"], str(datetime.date.today()))
+
+    def test_pause_skips_and_until_ends(self):
+        rec = self.add(until=str(self.months_ago(1)))
+        books.pause_recurring(self.conn, rec["id"], True, "Priya")
+        self.assertEqual(books.run_recurring(self.conn)["drafts"], [])
+        self.conn.execute("UPDATE recurring SET paused = 0")
+        self.conn.commit()
+        self.assertEqual(len(books.run_recurring(self.conn)["drafts"]), 2)
+        self.assertEqual(books.get_recurring(self.conn, rec["id"])["state"], "ended")
+        self.conn.execute("UPDATE recurring SET until = NULL, paused = 1, next_date = start_date")
+        self.conn.commit()
+        self.assertGreaterEqual(books.pause_recurring(self.conn, rec["id"], False, "Priya")["next_date"],
+                                str(datetime.date.today()))  # the months it was paused are not billed
+
+    def test_one_that_fails_does_not_stop_the_others(self):
+        bad = self.add()["id"]
+        good = books.create_recurring(self.conn, {"customer": {"id": self.conn.execute("SELECT MAX(id) FROM parties").fetchone()[0]},
+            "every": "year", "start": str(datetime.date.today()), "lines": [{"description": "Domain", "unit_price": "10"}]})["id"]
+        self.conn.execute("UPDATE recurring SET draft = json_set(draft, '$.currency', 'nonsense') WHERE id = ?", (bad,))
+        self.conn.commit()
+        out = books.run_recurring(self.conn)
+        self.assertEqual(([d["total_cents"] for d in out["drafts"]], [e["recurring_id"] for e in out["errors"]]), ([1000], [bad]))
+        self.assertNotEqual(good, bad)
+
+    def test_what_cannot_repeat_is_refused(self):
+        c = {"id": self.customer()["id"]}
+        self.assertEqual(self.add(customer=c)["party_id"], c["id"])
+        for extra, msg in (({"every": "day"}, "every"), ({"start": None}, "start"), ({"start": "2001-01-01"}, "year ago"),
+                           ({"due_date": "2027-01-01"}, "leave out due_date"), ({"customer": {"name": "New"}}, "contact"),
+                           ({"lines": []}, "at least one line"), ({"until": "2001-01-01"}, "before start")):
+            with self.assertRaisesRegex(ValueError, msg):
+                self.add(**{"customer": c, **extra})
+        self.assertEqual(len(books.list_recurring(self.conn)), 1)
+
+    def test_reminder_for_overdue_customer_invoices_only(self):
+        inv = books.create_draft(self.conn, {"customer": {"id": self.customer(email="ap@fjord.example")["id"]},
+                                             "lines": [{"description": "x", "unit_price": "1000"}]})
+        inv = books.issue_invoice(self.conn, inv["id"], "Priya")
+        self.assertIsNone(inv["reminder"])  # due in 14 days
+        inv_id = inv["invoice"]["id"]
+        with self.assertRaisesRegex(ValueError, "overdue"):
+            books.mark_reminded(self.conn, inv_id, "ap@fjord.example", "Priya")
+        bill = books.ingest(self.conn, {**SAMPLE, "issue_date": "2026-01-01", "due_date": "2026-01-02"})
+        books.set_status(self.conn, bill["id"], "approved", "Priya")  # overdue, but we owe this one
+        self.conn.execute("UPDATE invoices SET due_date = date('now', 'localtime', '-5 days') WHERE id = ?", (inv_id,))
+        self.conn.commit()
+        books.add_payment(self.conn, inv_id, "400", actor="Priya")
+        [r] = books.list_reminders(self.conn)
+        self.assertEqual((r["id"], r["to"], r["last_sent"]), (inv_id, "ap@fjord.example", None))
+        for text in (inv["invoice"]["number"], "EUR 1,000.00", "5 days ago", "EUR 600.00 of it is still open"):
+            self.assertIn(text, r["body"])
+        sent = books.mark_reminded(self.conn, inv_id, "ap@fjord.example", "Priya")["reminder"]["last_sent"]
+        self.assertEqual(sent["to"], "ap@fjord.example")
+        books.add_payment(self.conn, inv_id, "600", actor="Priya")
+        self.assertEqual(books.list_reminders(self.conn), [])
 
 
 class OrderTest(unittest.TestCase):

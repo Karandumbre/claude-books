@@ -1,6 +1,6 @@
 ---
 name: claude-books
-description: Bookkeeping in a local SQLite database for a bookkeeper to review. Read uploaded invoices, bills, receipts and bank statements (PDF or image), draft invoices to send, match payments, and answer questions about what is owed, overdue, aging, cash, profit and loss and the balance sheet. Prepares GST and VAT return data and Indian e-invoices. Use when the user uploads or mentions an invoice, bill, receipt or bank statement, asks about payables, receivables, AR/AP, aging, cash, P&L, balance sheet, GST, VAT, GSTR, IRN, or wants the bookkeeping dashboard.
+description: Bookkeeping in a local SQLite database for a bookkeeper to review. Read uploaded invoices, bills, receipts and bank statements (PDF or image), draft one-off and recurring invoices to send, draft payment reminders, match payments, and answer questions about what is owed, overdue, aging, cash, profit and loss and the balance sheet. Prepares GST and VAT return data and Indian e-invoices. Use when the user uploads or mentions an invoice, bill, receipt or bank statement, asks about payables, receivables, AR/AP, aging, cash, P&L, balance sheet, GST, VAT, GSTR, IRN, or wants the bookkeeping dashboard.
 ---
 
 # claude-books
@@ -286,6 +286,37 @@ from the countries and the reverse-charge flag; pass `--zero-category E` for an 
 returns to the user. The user sends the file through their Peppol access point (or software); nothing here sends it.
 Some countries add rules on top of Peppol (the Netherlands needs a KvK number as `registration_no`): check the
 current rules before the first export for a country.
+
+## Recurring invoices
+
+For rent, a retainer or a subscription, save the invoice once: `books.py recurring add rent.json` with
+`{"customer": {"id": 7}, "every": "month", "start": "2027-01-01", "until": "2027-12-31", "lines": [...]}`.
+
+- `every` is week, month, quarter or year. `start` is the date of the first invoice; `until` is optional.
+- The other fields are as on a draft invoice, but leave out `due_date` (the customer's payment terms apply; set
+  `payment_terms_days` on the contact) and `checks`. The customer must already be a contact.
+- In descriptions and notes, `{month}`, `{year}` and `{date}` become the date of each invoice: "Rent {month} {year}"
+  gives "Rent January 2027". To bill at each month's end, start on a 31st (`2027-01-31`): shorter months then
+  use their own last day. A start on the 30th stays on the 30th.
+- Read the customer, amount, schedule and first date back to the user before you save it.
+
+`books.py recurring run` makes the drafts that are due, missed dates included, and never the same one twice. Run it
+at the start of a bookkeeping session; opening the dashboard does it too. Tell the user about the new drafts and any
+`errors`. Tax rules may have changed since it was saved, so check each new draft and save that with
+`books.py taxcheck ID checks.json`. A person issues each draft as usual.
+
+`books.py recurring` lists them; `recurring pause ID` and `recurring resume ID` stop and restart one (dates that pass
+meanwhile are skipped). To change a price, pause the old one and add a new one from the new date. Only do either when
+the user asks.
+
+## Payment reminders
+
+`books.py reminders` lists every overdue customer invoice with a polite reminder (`to`, `subject`, `body`) and when the
+last one was sent. Offer it when the user asks who is late. Adapt the tone and translate it into the customer's
+language, but keep the numbers and dates. Say when a reminder went out only a few days ago. Do not add bank details: the email points to
+the ones on the invoice. First ask whether recent bank payments have been entered, so nobody who paid is chased.
+Prepare it as an email **draft** for the user to send, under the same rule as invoices: never send without
+their OK for that recipient and text. Once it is sent, record it with `books.py reminded ID --to customer@example.com`.
 
 ## Quotes and purchase orders
 

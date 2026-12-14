@@ -109,6 +109,19 @@ CREATE TABLE IF NOT EXISTS order_lines (
   unit             TEXT
 );
 
+-- Invoices we send again and again (rent, a retainer). Each due date becomes a draft that a person issues.
+CREATE TABLE IF NOT EXISTS recurring (
+  id         INTEGER PRIMARY KEY,
+  party_id   INTEGER NOT NULL REFERENCES parties(id),
+  every      TEXT NOT NULL CHECK (every IN ('week', 'month', 'quarter', 'year')),
+  start_date TEXT NOT NULL,   -- dates are counted from here, so the 31st falls on the last day of shorter months
+  next_date  TEXT NOT NULL,   -- the next draft to make
+  until      TEXT,            -- no drafts after this date
+  paused     INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+  draft      TEXT NOT NULL,   -- JSON: what create_draft takes; {month}, {year} and {date} are filled in per draft
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Bank accounts of our company (party_id NULL) and of contacts.
 -- Numbers are never edited: a changed account is a new row, and the old one is retired.
 -- Only a person can mark an account verified; one read from an invoice starts unverified.

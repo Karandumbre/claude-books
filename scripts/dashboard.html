@@ -171,7 +171,20 @@ const tabs = {
     return `<div class="bar">Extracted by Claude, waiting for a person to check against the original file.</div>` + invoiceTable(rows);
   },
   payable: () => kindView("payable", "Bills you owe (approved)."),
-  receivable: () => kindView("receivable", "Invoices customers owe you (approved)."),
+  async receivable() {
+    const rows = await api("/api/recurring");
+    return await kindView("receivable", "Invoices customers owe you (approved).") + `<h2>Recurring invoices</h2>` +
+      (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Customer</th><th>For</th><th class="num">Total</th><th>Every</th>
+        <th>Next draft</th><th>Until</th><th>Status</th><th></th></tr></thead><tbody>
+        ${rows.map(r => `<tr><td><button class="link" data-contact="${r.party_id}">${esc(r.party)}</button></td>
+          <td style="white-space:normal">${esc(r.draft.lines.map(l => l.description).join(", "))}</td>
+          <td class="num">${money(r.total_cents, r.currency)}</td><td>${esc(r.every)}</td>
+          <td>${r.state === "active" ? esc(r.next_date) + (r.next_date < today() ? ` <span class="flag">⚠ not drafted, ask Claude why</span>` : "") : ""}</td>
+          <td>${esc(r.until)}</td><td><span class="pill">${esc(r.state)}</span></td>
+          <td>${r.state === "ended" ? "" : `<button class="link" data-recurring="${r.id}/${r.paused ? "resume" : "pause"}">${r.paused ? "Resume" : "Pause"}</button>`}</td></tr>`).join("")}
+        </tbody></table></div><p class="bar">Each one becomes a draft in Review when its date comes and you open or reload this page. A person issues it.</p>`
+      : `<div class="empty">None yet. Ask Claude, for example: "invoice Blue Fern €500 rent on the 1st of every month".</div>`);
+  },
   async all() { return invoiceTable(await api("/api/invoices")); },
   async bank() {
     const rows = await api(`/api/transactions${state.openOnly ? "" : "?all=1"}`);
@@ -400,6 +413,8 @@ function renderDetail(d) {
       ${i.status !== "needs_review" ? `<button class="btn" data-status="needs_review">Back to review</button>` : ""}
     </div>`}
 
+    ${reminderSection(d)}
+
     ${checksSection(d)}
 
     ${i.issue_state === "draft" ? "" : linesTable(d)}
@@ -427,6 +442,10 @@ function renderDetail(d) {
     e.preventDefault();
     write(`/api/invoices/${i.id}/sent`, { to: e.target.to.value }, "Marked as sent");
   };
+  if ($("#reminded")) $("#reminded").onsubmit = e => {
+    e.preventDefault();
+    write(`/api/invoices/${i.id}/reminded`, { to: e.target.to.value }, "Reminder recorded");
+  };
   if ($("#edit")) $("#edit").onsubmit = e => {
     e.preventDefault();
     write(`/api/invoices/${i.id}`, { fields: Object.fromEntries(new FormData(e.target)) }, "Saved");
@@ -441,6 +460,19 @@ function renderDetail(d) {
     if (confirm("Remove this payment? It stays in the history log."))
       write(`/api/payments/${b.dataset.delPayment}/delete`, {}, "Payment removed");
   });
+}
+
+function reminderSection(d) {
+  const r = d.reminder;
+  if (!r) return "";
+  return `<h2>Payment reminder</h2>
+    ${r.last_sent ? `<p class="bar">Last sent to ${esc(r.last_sent.to)} on ${esc(r.last_sent.at)} (UTC).</p>` : ""}
+    <details><summary style="cursor:pointer">Read the reminder</summary><p style="white-space:pre-wrap">${esc(r.body)}</p></details>
+    <div class="actions"><a class="btn" href="${esc(`mailto:${encodeURIComponent(r.to || "")}?subject=${encodeURIComponent(r.subject)}&body=${encodeURIComponent(r.body)}`)}">Email reminder…</a></div>
+    <form class="grid" id="reminded" style="margin-top:8px">
+      <label class="wide">Reminder sent to (send the email yourself, then record it here)
+        <input name="to" type="email" value="${esc(r.to)}" required></label>
+      <div class="actions wide"><button class="btn" type="submit">Record reminder</button></div></form>`;
 }
 
 // ---------- tax rules and checks ----------
@@ -836,6 +868,8 @@ $("#view-wrap").addEventListener("click", e => {
   const jb = e.target.closest("[data-journal]");
   if (jb) return write(`/api/journals/${jb.dataset.journal}/status`, { status: jb.dataset.jstatus },
     jb.dataset.jstatus === "approved" ? "Journal approved" : "Journal rejected", () => {});
+  const rec = e.target.closest("[data-recurring]");
+  if (rec) return write(`/api/recurring/${rec.dataset.recurring}`, {}, rec.textContent === "Pause" ? "Paused" : "Resumed", () => {});
   const acct = e.target.closest("[data-account]");
   if (acct) return openAccount(acct.dataset.account);
   const contact = e.target.closest("[data-contact]");
