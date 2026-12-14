@@ -1387,7 +1387,7 @@ def doc_page(conn, doc, lines, party, title, to, banner="", top="", ref="", unti
     tax_html = f"<tr><td>{esc(w('Tax'))}</td><td class=n>{money(doc['tax_cents'])}</td></tr>" if stored_tax else "".join(
         "".join(f"<tr><td>{on(f'{name} {part_rate:g}%', g[0])}</td><td class=n>{money(t)}</td></tr>"
                 for name, part_rate, t in g[2]) if g[2] else
-        f"<tr><td>{on(f"{w('Tax')} {rate:g}%", g[0])}</td><td class=n>{money(g[1])}</td></tr>"
+        f"<tr><td>{on(w('Tax') + f' {rate:g}%', g[0])}</td><td class=n>{money(g[1])}</td></tr>"
         for rate, g in sorted(tax_by_rate(rows, split).items()))
     return f"""<!doctype html><html lang="{esc(party['language'] or 'en')}" dir="{LANGUAGES.get(party['language'], {}).get('dir', 'ltr')}"><head><meta charset="utf-8"><title>{esc(doc['number'])}</title>
 <style>
