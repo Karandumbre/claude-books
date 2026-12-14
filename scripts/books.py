@@ -112,7 +112,8 @@ NEW_COLUMNS = {
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT"),
                 ("credit_note_prefix", "TEXT NOT NULL DEFAULT 'CN-{year}-'"), ("next_credit_note_no", "INTEGER NOT NULL DEFAULT 1"),
-                ("debit_note_prefix", "TEXT NOT NULL DEFAULT 'DN-{year}-'"), ("next_debit_note_no", "INTEGER NOT NULL DEFAULT 1")],
+                ("debit_note_prefix", "TEXT NOT NULL DEFAULT 'DN-{year}-'"), ("next_debit_note_no", "INTEGER NOT NULL DEFAULT 1"),
+                ("locked_until", "TEXT")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
     "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
     "bank_transactions": [("account_code", "TEXT")],
@@ -321,6 +322,47 @@ def upsert_party(conn, party, kind):
         conn.execute(f"UPDATE parties SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",
                      (*sets.values(), row["id"]))
     return row["id"]
+
+
+# ---------- locked periods ----------
+
+def check_lock(conn, *dates, inv_id=None):
+    """Refuse a change to what counts on a locked date. With inv_id, the dates of its payments too: they count
+    only while the invoice is approved. Call it before any write that moves the ledger or a tax return."""
+    lock = (get_company(conn) or {}).get("locked_until")
+    if not lock:
+        return
+    if inv_id:
+        dates += tuple(r[0] for r in conn.execute("SELECT paid_on FROM payments WHERE invoice_id = ?", (inv_id,)))
+    if hit := [d for d in dates if d and d <= lock]:
+        raise ValueError(f"{min(hit)} is in a locked period (up to {lock}). A person can unlock it in Settings; "
+                         "to correct an invoice you sent, use a credit note instead")
+
+
+def set_lock(conn, until, actor, note=None):
+    """Lock everything up to a date, or with an earlier or no date unlock it. Only a person can, and unlocking needs a reason."""
+    actor = to_actor(actor)
+    if actor.lower() == "claude":
+        raise ValueError("only a person can lock or unlock a period")
+    company = get_company(conn)
+    if not company:
+        raise ValueError("set up the company profile first")
+    until, old, note = to_date(until, "date"), company["locked_until"], str(note or "").strip() or None
+    if until and until >= str(datetime.date.today()):
+        raise ValueError("date: lock a period that is over, so before today")
+    if old and (not until or until < old) and not note:
+        raise ValueError("note: say why you are unlocking it")
+    if until != old:
+        with conn:
+            conn.execute("UPDATE company SET locked_until = ? WHERE id = 1", (until,))
+            log(conn, actor, None, "period locked" if until and until > (old or "") else "period unlocked",
+                {"from": old, "to": until, "note": note})
+    count = lambda sql: conn.execute(sql, (until or "",)).fetchone()[0]
+    return {"locked_until": until, "left_open": {  # these cannot be finished while it is locked
+        "invoices to review": count("""SELECT COUNT(*) FROM invoices WHERE status = 'needs_review' AND issue_state IS NULL
+                                       AND issue_date <= ?"""),
+        "bank lines to match": count("SELECT COUNT(*) FROM bank_txn_view WHERE state IN ('unmatched', 'partial') AND booked_on <= ?"),
+        "journal entries to approve": count("SELECT COUNT(*) FROM journals WHERE status = 'needs_review' AND entry_date <= ?")}}
 
 
 # ---------- writes ----------
@@ -532,6 +574,8 @@ def update_invoice(conn, inv_id, fields, actor):
     po = cols.pop("po_number", None) if "po_number" in cols else False
     if not cols and po is False:
         return before
+    if before["status"] == "approved":
+        check_lock(conn, before["issue_date"], cols.get("issue_date"), inv_id=inv_id)
     with conn:
         if po is not False:
             link_po(conn, inv_id, po)
@@ -595,6 +639,8 @@ def set_status(conn, inv_id, status, actor):
             and get_row(conn, row["original_id"])["status"] == "rejected":
         raise ValueError(f"the invoice it corrects ({row['original_number']}) is rejected")
     if old != status:
+        if "approved" in (old, status):
+            check_lock(conn, row["issue_date"], inv_id=inv_id)
         with conn:
             conn.execute("UPDATE invoices SET status = ? WHERE id = ?", (status, inv_id))
             log(conn, actor, inv_id, status, {"from": old})
@@ -608,6 +654,7 @@ def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None,
     if not cents or cents <= 0:
         raise ValueError("amount: must be more than zero")
     paid_on = to_date(paid_on, "date") or datetime.date.today().isoformat()
+    check_lock(conn, paid_on)
     with conn:
         cur = conn.execute(
             "INSERT INTO payments(invoice_id, paid_on, amount_cents, method, reference, bank_txn_id) VALUES (?,?,?,?,?,?)",
@@ -623,6 +670,8 @@ def delete_payment(conn, payment_id, actor):
     p = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
     if not p:
         raise LookupError(f"no payment {payment_id}")
+    if get_row(conn, p["invoice_id"])["status"] == "approved":
+        check_lock(conn, p["paid_on"])
     with conn:
         conn.execute("DELETE FROM payments WHERE id = ?", (payment_id,))
         log(conn, actor, p["invoice_id"], "payment removed", dict(p))  # full row kept in the log
@@ -1198,6 +1247,7 @@ def issue_invoice(conn, inv_id, actor):
             raise ValueError("add at least one line first")
         if row["original_id"] and get_row(conn, row["original_id"])["status"] != "approved":
             raise ValueError("the invoice this note corrects is void")
+        check_lock(conn, inv_id=inv_id)
         company = get_company(conn)
         today = datetime.date.today()
         series = row["doc_type"]
@@ -1745,6 +1795,7 @@ def import_statement(conn, account_id, data, actor="claude"):
             cur = conn.execute(f"INSERT OR IGNORE INTO bank_transactions({', '.join(r)}) VALUES ({', '.join('?' * len(r))})",
                                list(r.values()))
             if cur.rowcount:
+                check_lock(conn, r["booked_on"])  # lines already imported are fine; a new one undoes the whole import
                 added.append(cur.lastrowid)
         log(conn, actor, None, "statement imported",
             {"bank_account_id": account_id, "file": text(data.get("file")), "lines": len(rows), "new": len(added)})
@@ -1839,6 +1890,7 @@ def set_txn_ignored(conn, txn_id, note, actor, account=None):
     account = posting_account(conn, account) if note else None
     if note and t["state"] == "matched":
         raise ValueError("this line is fully matched; remove its payments first")
+    check_lock(conn, t["booked_on"])
     with conn:
         conn.execute("UPDATE bank_transactions SET ignored_note = ?, ignored_by = ?, account_code = ? WHERE id = ?",
                      (note, note and actor, account, txn_id))
@@ -1893,6 +1945,8 @@ def save_account(conn, code, fields, actor):
         raise ValueError(f"type: one of {', '.join(ACCOUNT_TYPES)}")
     if old and old["system"] and typ != old["type"]:
         raise ValueError(f"{code} is a system account; its type stays {old['type']}")
+    if old and typ != old["type"]:  # moves its past entries between the profit and loss and the balance sheet
+        check_lock(conn, conn.execute("SELECT MIN(entry_date) FROM ledger WHERE account_code = ?", (code,)).fetchone()[0])
     with conn:
         conn.execute("""INSERT INTO ledger_accounts(code, name, type) VALUES (?,?,?)
                         ON CONFLICT(code) DO UPDATE SET name = excluded.name, type = excluded.type""", (code, name, typ))
@@ -1964,6 +2018,7 @@ def create_journal(conn, data, actor="claude"):
         errors.append(f"does not balance: debits {Decimal(d) / 100} and credits {Decimal(c) / 100}")
     if errors:
         raise ValueError("journal not saved:\n  " + "\n  ".join(errors))
+    check_lock(conn, entry_date)
     with conn:
         jid = conn.execute("INSERT INTO journals(entry_date, memo, created_by) VALUES (?,?,?)",
                            (entry_date, memo, actor)).lastrowid
@@ -1984,6 +2039,8 @@ def set_journal_status(conn, journal_id, status, actor):
     if j["status"] == "rejected":
         raise ValueError("this journal was rejected; draft a new one")
     if j["status"] != status:
+        if "approved" in (j["status"], status):
+            check_lock(conn, j["entry_date"])
         with conn:
             conn.execute("UPDATE journals SET status = ?, approved_by = ? WHERE id = ?",
                          (status, actor if status == "approved" else j["approved_by"], journal_id))
@@ -2849,6 +2906,7 @@ def main(argv=None):
     p.add_argument("--source", default="GSTR-2B", help="name of the filing (default GSTR-2B)")
     p = sub.add_parser("report"); p.add_argument("which", choices=["trial", "pl", "bs"])
     p.add_argument("--from", dest="start"); p.add_argument("--to", dest="end")
+    # No lock or unlock command on purpose: a person does that, in the dashboard's Settings.
     # No issue command on purpose: a person issues invoices, in the dashboard.
     # No approve/reject command on purpose: approval is the bookkeeper's job, in the dashboard.
     a = ap.parse_args(argv)

@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS company (
   credit_note_prefix  TEXT NOT NULL DEFAULT 'CN-{year}-',
   next_credit_note_no INTEGER NOT NULL DEFAULT 1,
   debit_note_prefix   TEXT NOT NULL DEFAULT 'DN-{year}-',
-  next_debit_note_no  INTEGER NOT NULL DEFAULT 1
+  next_debit_note_no  INTEGER NOT NULL DEFAULT 1,
+  locked_until    TEXT             -- what counts up to and including this date cannot change; only a person sets it
 );
 
 -- Contacts: customers, vendors, or both.
@@ -315,6 +316,8 @@ SELECT
          WHEN i.issue_date > date(i.created_at, '+31 days') THEN 'issue date is in the future, check the year; '
          WHEN i.issue_date < date(i.created_at, '-1 year') THEN 'issue date is more than a year ago, check the year; '
          ELSE '' END ||
+    CASE WHEN i.issue_state IS NULL AND i.status = 'needs_review' AND i.issue_date <= (SELECT locked_until FROM company)
+         THEN 'dated in a locked period, a person must unlock it before approving; ' ELSE '' END ||
     CASE WHEN i.doc_type <> 'credit_note' AND i.balance < 0 THEN 'payments and credit notes are more than the total: a refund is owed; '
          WHEN i.doc_type = 'credit_note' AND i.balance > 0 THEN 'refunded more than the credit note; ' ELSE '' END ||
     CASE WHEN i.doc_type <> 'invoice' AND i.original_id IS NULL AND i.status = 'needs_review'

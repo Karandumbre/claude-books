@@ -1102,6 +1102,84 @@ class PayFromInvoiceTest(unittest.TestCase):
         self.assertNotIn("Pay online", books.render_invoice(self.conn, inv["id"]))
 
 
+class LockTest(unittest.TestCase):
+    tearDown = BooksTest.tearDown
+
+    def setUp(self):
+        StatementTest.setUp(self)  # an approved bill of 1416.00 of 2026-11-28, and a company bank account
+
+    def lock(self, until="2026-11-30", actor="Priya", note=None):
+        return books.set_lock(self.conn, until, actor, note)
+
+    def ledger(self):
+        return [tuple(r) for r in self.conn.execute(
+            """SELECT entry_date, source, source_id, currency, account_code, amount_cents, account_type FROM ledger
+               WHERE entry_date <= '2026-11-30' ORDER BY 1, 2, 3, 5, 6""")]
+
+    def test_nothing_that_counts_in_a_locked_period_can_change(self):
+        conn, bill = self.conn, self.bill["id"]
+        books.save_account(conn, "6100", {"name": "Bank fees", "type": "expense"}, "Priya")
+        statement = lambda day, amount: {"transactions": [{"date": day, "amount": amount, "currency": "USD", "description": "x" + amount}]}
+        old_line, old_fee = [books.import_statement(conn, self.acct, statement("2026-11-29", a))["ids"][0] for a in ("-1000.00", "-5.00")]
+        books.set_txn_ignored(conn, old_fee, "fee", "Priya", "6100")
+        paid = books.match_txn(conn, old_line, bill, "400", "Priya")["payments"][0]["id"]
+        entry = lambda day: {"date": day, "memo": "m", "lines": [{"account": "3000", "debit": 1}, {"account": "4000", "credit": 1}]}
+        done, waiting = [books.create_journal(conn, entry("2026-11-30"))["id"] for _ in range(2)]
+        books.set_journal_status(conn, done, "approved", "Priya")
+        prepaid = books.ingest(conn, {**SAMPLE, "number": "DEC", "issue_date": "2026-12-01", "paid": {"method": "cash", "date": "2026-11-30"}})["id"]
+        draft = books.create_draft(conn, {"customer": {"name": "C"}, "lines": [{"description": "x", "unit_price": "5"}]})["id"]
+        books.add_payment(conn, draft, "5", "2026-11-30", actor="Priya")
+        left = self.lock()["left_open"]
+        self.assertEqual(left, {"invoices to review": 0, "bank lines to match": 1, "journal entries to approve": 1})
+        late = books.ingest(conn, {**SAMPLE, "number": "LATE", "receipt": True, "paid": {"method": "cash", "date": "2026-11-28"}})
+        self.assertIn("locked period", late["flags"])  # read in, but it does not count yet
+        before = self.ledger()
+        for what, change in {
+            "edit": lambda: books.update_invoice(conn, bill, {"total": "9"}, "Priya"),
+            "move out": lambda: books.update_invoice(conn, bill, {"issue_date": "2026-12-05"}, "Priya"),
+            "reject": lambda: books.set_status(conn, bill, "rejected", "Priya"),
+            "approve late": lambda: books.set_status(conn, late["id"], "approved", "Priya"),
+            "approve one paid in it": lambda: books.set_status(conn, prepaid, "approved", "Priya"),
+            "issue one paid in it": lambda: books.issue_invoice(conn, draft, "Priya"),
+            "pay": lambda: books.add_payment(conn, bill, "1", "2026-11-30", actor="Priya"),
+            "remove payment": lambda: books.delete_payment(conn, paid, "Priya"),
+            "match": lambda: books.match_txn(conn, old_line, bill, "1", "Priya"),
+            "ignore": lambda: books.set_txn_ignored(conn, old_fee, "", "Priya"),
+            "import": lambda: books.import_statement(conn, self.acct, statement("2026-11-30", "-7.00")),
+            "new journal": lambda: books.create_journal(conn, entry("2026-11-01")),
+            "approve journal": lambda: books.set_journal_status(conn, waiting, "approved", "Priya"),
+            "reject journal": lambda: books.set_journal_status(conn, done, "rejected", "Priya"),
+            "retype account": lambda: books.save_account(conn, "6100", {"type": "asset"}, "Priya"),
+        }.items():
+            with self.subTest(what), self.assertRaisesRegex(ValueError, "locked period"):
+                change()
+        self.assertEqual(self.ledger(), before)
+        # What belongs to the open period still works.
+        self.assertEqual(books.import_statement(conn, self.acct, statement("2026-11-29", "-5.00"))["already_imported"], 1)
+        new = books.import_statement(conn, self.acct, statement("2026-12-01", "-50.00"))["ids"][0]
+        books.match_txn(conn, new, bill, None, "Priya")
+        books.update_invoice(conn, late["id"], {"issue_date": "2026-12-02"}, "Priya")  # a misread date can be fixed
+        books.save_account(conn, "6100", {"name": "Fees"}, "Priya")
+        books.set_journal_status(conn, waiting, "rejected", "Priya")
+        self.assertEqual(self.ledger(), before)
+
+    def test_only_a_person_unlocks_and_says_why(self):
+        with self.assertRaisesRegex(ValueError, "only a person"):
+            self.lock(actor="claude")
+        with self.assertRaisesRegex(ValueError, "cannot set"):
+            books.set_company(self.conn, {"locked_until": "2026-11-30"}, "claude")
+        with self.assertRaisesRegex(ValueError, "before today"):
+            self.lock("2099-01-01")
+        self.lock()
+        for until in ("2026-10-31", ""):
+            with self.assertRaisesRegex(ValueError, "why"):
+                self.lock(until)
+        self.assertIsNone(self.lock("", note="late bill from Acme")["locked_until"])
+        books.set_status(self.conn, self.bill["id"], "rejected", "Priya")
+        self.assertEqual([r[0] for r in self.conn.execute("SELECT action FROM audit_log WHERE action LIKE 'period%' ORDER BY id")],
+                         ["period locked", "period unlocked"])
+
+
 class RecurringTest(unittest.TestCase):
     setUp, tearDown, customer = BooksTest.setUp, BooksTest.tearDown, BooksTest.customer
 

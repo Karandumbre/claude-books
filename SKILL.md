@@ -401,6 +401,9 @@ Read `reference/ledger.md` before drafting journal entries, adding accounts or r
   Do not match or ignore bank lines unless the user tells you to; suggest, and let them confirm.
 - Do not register e-invoices or generate e-way bills yourself, and never type portal credentials.
 - Do not file tax returns or upload anything to a tax portal; prepare them for a person to check and file.
+- Do not lock or unlock periods. There is no command for it: a person does it in the dashboard's Settings. If a change is
+  refused because its date is locked, do not change the date to get around it. Tell the user, and let them choose: unlock
+  it with a reason, or correct it in the current period (a credit note for an invoice they sent, a journal entry dated now).
 - Do not approve journal entries. There is no command for it: a person approves them in the dashboard.
 - Do not send an invoice or any email without the user's explicit OK for that recipient and message.
 - Do not verify bank accounts. There is no command for it: a person confirms details outside the invoice

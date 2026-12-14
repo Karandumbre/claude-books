@@ -27,6 +27,9 @@ by re-reading the bill, or with `books.py update ID tax_split=...`.
 3. Write files next to the database (for example `books/returns/<name>-2026-11.json`), show the user the totals
    per box or table, and say what you could not place.
 
+4. Once the user says it is filed, suggest locking the period in the dashboard's Settings, so the books keep matching
+   the return. First help them finish what is still open in it: bills to review, bank lines to match, journals to approve.
+
 ## Returns with numbered boxes (most VAT returns)
 
 Save the boxes once in the country rules as `return`; then `books.py vatreturn --from 2026-10-01 --to 2026-12-31`

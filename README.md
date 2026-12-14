@@ -165,6 +165,14 @@ sales and purchases go in each box with your country's rules, and `books.py vatr
 taxable amount and tax per box, reverse charge counted on both sides, and the amount to pay or reclaim. Anything
 that fits no box, or is in another currency, is listed rather than left out.
 
+## Locking past periods
+
+After a return is filed, lock its period under **Settings**. Nothing that counts up to that date can change any more:
+approved invoices, payments, matched bank lines and journal entries. A bill that turns up late can still be read into
+Review, but not approved until a person unlocks the period and says why; that stays in the activity log. Claude cannot
+lock or unlock. Contacts and tax rules are not locked, so do not change a vendor's tax ID and expect an old report to stay
+the same.
+
 ## Peppol e-invoices (Europe)
 
 `books.py peppol ID` turns an issued invoice into Peppol BIS 3.0 UBL XML for your access point to send, and
@@ -226,7 +234,7 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 
 It tracks invoices, bills, payments and contacts, creates quotes, purchase orders, one-off and recurring invoices to send, drafts payment reminders, and matches bank statement lines to them. Peppol credit notes are not supported yet (credit notes are printed),
 and e-invoices are sent or uploaded by you: there is no direct Peppol or tax portal connection. It keeps a double-entry ledger with profit and loss and a balance
-sheet and prepares tax return data, but does not file tax returns, close years or lock past periods, depreciate assets on its own, or
+sheet and prepares tax return data, but does not file tax returns, close years, depreciate assets on its own, or
 handle several companies. Statement matching needs the same currency on both sides (no FX), and lines
 are not fetched from the bank automatically. Line items cannot be edited in the dashboard
 (header fields and totals can).

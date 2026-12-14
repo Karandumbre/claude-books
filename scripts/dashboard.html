@@ -324,6 +324,14 @@ const tabs = {
         <div class="actions wide"><button class="btn primary" type="submit">Save company</button></div>
       </form>
       ${c.legal_name ? bankSection(accounts, null) : ""}</div>
+      ${c.legal_name ? `<div class="panel" style="margin-top:16px"><h2>Lock past periods</h2>
+        <p class="bar" style="display:block">${c.locked_until ? `<strong>Locked up to and including ${esc(c.locked_until)}.</strong>` : "Nothing is locked."}
+          After a tax return is filed, lock its period: approved invoices, payments, bank lines and journal entries dated
+          in it can then not change.</p>
+        <form class="grid" id="lock">
+          <label>Lock up to and including (empty: unlock all)<input name="until" type="date" value="${esc(c.locked_until)}"></label>
+          <label>Reason (needed to unlock)<input name="note" placeholder="e.g. Q3 VAT return filed"></label>
+          <div class="actions wide"><button class="btn" type="submit">Save lock</button></div></form></div>` : ""}
       <div class="panel" style="margin-top:16px">${rulesSection(rules, c.country)}</div>`;
   },
   async activity() {
@@ -911,6 +919,13 @@ $("#view").addEventListener("submit", e => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
     return write("/api/accounts", { code: f.code, fields: { name: f.name, type: f.type } }, "Account saved", () => {});
+  }
+  if (e.target.id === "lock") {
+    e.preventDefault();
+    return write("/api/lock", Object.fromEntries(new FormData(e.target)), "Saved", d => {
+      const left = Object.entries(d.left_open).filter(([, n]) => n).map(([what, n]) => `${what} (${n})`).join(", ");
+      if (left) toast(`Locked, but this period still has open work: ${left}. Unlock it to finish that.`, true);
+    });
   }
   if (e.target.id !== "company") return;
   e.preventDefault();

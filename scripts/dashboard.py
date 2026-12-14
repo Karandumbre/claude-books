@@ -156,6 +156,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.get_invoice(conn, int(m[1])))
             if path == "/api/company":
                 return self.send(200, books.set_company(conn, body.get("fields") or {}, actor))
+            if path == "/api/lock":
+                return self.send(200, books.set_lock(conn, body.get("until"), actor, body.get("note")))
             if path == "/api/drafts":
                 f = body.get("fields") or {}
                 if not str(f.get("customer_id") or "").isdigit():
