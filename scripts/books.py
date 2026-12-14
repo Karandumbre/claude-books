@@ -2851,6 +2851,11 @@ def main(argv=None):
     p.add_argument("--date"); p.add_argument("--method"); p.add_argument("--reference")
     sub.add_parser("summary")
     p = sub.add_parser("backup"); p.add_argument("folder", help="where to put the zip: another disk or a synced folder")
+    p = sub.add_parser("export", help="one zip for an accountant: CSV tables and Tally XML")
+    p.add_argument("folder"); p.add_argument("--from", dest="start"); p.add_argument("--to", dest="end")
+    p = sub.add_parser("import", help="contacts and open invoices from CSV, QuickBooks, Tally XML or an export zip")
+    p.add_argument("file"); p.add_argument("--kind", choices=KINDS); p.add_argument("--dates", choices=["dmy", "mdy"])
+    p.add_argument("--check", action="store_true", help="show what would happen and save nothing")
     p = sub.add_parser("query"); p.add_argument("sql")
     p = sub.add_parser("company"); p.add_argument("changes", nargs="*", help="field=value")
     sub.add_parser("contacts")
@@ -2947,6 +2952,15 @@ def main(argv=None):
                 out = add_payment(conn, a.id, a.amount, a.date, a.method, a.reference, a.actor)
             elif a.cmd == "backup":
                 out = {"backup": str(backup(conn, db, a.folder))}
+            elif a.cmd == "export":
+                import transfer  # here, because it imports this file
+                data, notes = transfer.export_zip(conn, a.start, a.end)
+                path = Path(a.folder) / f"books-export-{datetime.datetime.now():%Y%m%d-%H%M%S}.zip"
+                path.write_bytes(data)
+                out = {"file": str(path), "not_included": notes}
+            elif a.cmd == "import":
+                import transfer
+                out = transfer.import_file(conn, a.file, a.actor, a.kind, a.dates, a.check)
             elif a.cmd == "recurring":
                 if a.action in ("add", "pause", "resume") and not a.arg:
                     raise ValueError(f"recurring {a.action}: give " + ("a JSON file, or -" if a.action == "add" else "an id"))

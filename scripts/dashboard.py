@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import books
+import transfer
 
 PAGE = Path(__file__).with_name("dashboard.html")
 # Invoice files come from outside. Only these open in the browser; HTML, XML and SVG can run scripts with the
@@ -116,6 +117,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.trial_balance(conn, q.get("to")))
             if m := re.fullmatch(r"/invoices/(\d+)/print", path):
                 return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8")
+            if path == "/export.zip":
+                return self.send(200, transfer.export_zip(conn, q.get("from"), q.get("to"))[0], "application/zip", download=True)
             if path.startswith("/files/"):
                 return self.send_file(unquote(path[len("/files/"):]))
             self.send(404, {"error": "not found"})

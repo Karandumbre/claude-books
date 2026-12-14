@@ -422,6 +422,22 @@ Read `reference/ledger.md` before drafting journal entries, adding accounts or r
 - Back up: `books.py backup FOLDER` saves the database and the original files as one dated zip. Ask the user for a
   folder on another disk or a synced one: a copy on the same disk does not survive a lost laptop. The zip holds
   bank details, so tell them to keep it private. Offer it after setup and before anything risky.
+- For the accountant: `books.py export FOLDER --from 2026-04-01 --to 2027-03-31` writes one zip with CSV tables and Tally XML.
+  Tell the user what `not_included` says. It holds names, tax IDs and amounts, so ask where to put it.
+- Coming from another tool: `books.py import FILE --check` first, always. It saves nothing and reports what would be added,
+  `not_imported` rows with the reason, and `columns_not_used`. Show the user the counts and reasons, and run it without
+  `--check` only when they agree. It takes
+  - an export zip of this tool (into new, empty books; for a copy of everything use a backup instead),
+  - contacts or open invoices as CSV, including QuickBooks reports (Customer Contact List, Open Invoices, Unpaid Bills),
+  - Tally XML: Masters for customers and vendors, Bills Receivable or Bills Payable for open bills.
+
+  Say whose file it is with `--kind receivable` (customers) or `--kind payable` (vendors). For dates like 03/04/2026 ask
+  the user which comes first and add `--dates dmy` or `--dates mdy`; never guess. Import contacts before invoices. If a
+  column you need is in `columns_not_used`, copy the file and rename its header to ours (`party`, `number`, `issue_date`,
+  `due_date`, `total`, `open balance`, `tax`, `currency`). Import open invoices only: old paid ones would each need a review.
+  They count on their own invoice date, so tell the user that profit from before the switch is already in the old tool.
+  A part-paid invoice gets one payment, "paid before import", on its invoice date. Afterwards set the next invoice number
+  in Settings above the last one used.
 - Any question: `books.py query "<SELECT ...>"`. The connection is read-only.
 - Contacts (customers and vendors): `books.py contacts` lists them, `books.py contact 7` shows one with its
   invoices, `books.py contact new name="Fjord Data AS" role=vendor tax_id="NO923609016MVA" country=NO payment_terms_days=30`

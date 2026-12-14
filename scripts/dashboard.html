@@ -259,7 +259,8 @@ const tabs = {
       <form class="bar" id="period" style="flex-wrap:wrap">
         <label>From<input type="date" name="from" value="${esc(p.from)}" required></label>
         <label>To<input type="date" name="to" value="${esc(p.to)}" required></label>
-        <button class="btn" type="submit" style="align-self:end">Show</button></form>
+        <button class="btn" type="submit" style="align-self:end">Show</button>
+        <a class="btn" style="align-self:end" href="/export.zip?from=${esc(p.from)}&amp;to=${esc(p.to)}" download="books-${esc(p.from)}-to-${esc(p.to)}.zip">Export for accountant</a></form>
       <h2>Profit and loss · ${esc(p.from)} to ${esc(p.to)}</h2>${plHtml}
       <h2>Balance sheet · ${esc(p.to)}</h2>${bsHtml}
       <details><summary>Trial balance · ${esc(p.to)}</summary>${tbHtml || `<div class="empty">No approved entries yet.</div>`}</details>

@@ -76,6 +76,17 @@ That saves one dated zip with the database and the original invoice files. It is
 The zip is not encrypted and holds bank details, so keep it somewhere private. To restore, unzip it into an empty
 folder and use the `books.db` inside it.
 
+## Moving books in and out
+
+**To your accountant:** pick a period under **Ledger** and click **Export for accountant**. You get one zip with CSV
+tables (contacts, invoices, lines, payments, ledger) and two files for TallyPrime. Only approved documents are in it.
+The Tally files follow Tally's published format but have not been tried in a real Tally yet, so make a Tally backup first
+and compare the trial balance. They cover your main currency only.
+
+**From another tool:** give Claude the file and say where it is from. It reads contacts and open invoices from a CSV file,
+from QuickBooks reports saved as CSV, and from Tally exports (Masters, Bills Receivable, Bills Payable) saved as XML. Claude
+shows you what it would add before saving. Invoices then wait in Review for you, like any other.
+
 ## Receipts and petty cash
 
 Upload a receipt or till slip (fuel, taxi, a cash purchase) and Claude saves it as an expense on the right account,
