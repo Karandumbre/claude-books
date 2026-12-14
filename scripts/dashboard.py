@@ -208,7 +208,8 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/transactions/(\d+)/match", path):
                 if not str(body.get("invoice_id") or "").isdigit():
                     raise ValueError("invoice: choose one")
-                return self.send(200, books.match_txn(conn, int(m[1]), int(body["invoice_id"]), body.get("amount"), actor))
+                return self.send(200, books.match_txn(conn, int(m[1]), int(body["invoice_id"]), body.get("amount"), actor,
+                                                      body.get("line_amount"), body.get("rate")))
             if m := re.fullmatch(r"/api/transactions/(\d+)/ignore", path):
                 return self.send(200, books.set_txn_ignored(conn, int(m[1]), body.get("note"), actor, body.get("account")))
             if path == "/api/accounts":

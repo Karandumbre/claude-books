@@ -189,7 +189,7 @@ def tally_files(conn, company, ledger, lines):
     """One voucher per balanced group of ledger entries, so Tally gets exactly what our own reports show."""
     base, notes = company["base_currency"], []
     skipped = {(e["source"], e["source_id"]) for e in ledger if e["currency"] != base}
-    if skipped:  # shortcut: no exchange rates in the books, so no foreign vouchers; when rates are stored, add them
+    if skipped:  # shortcut: only paid invoices have a rate, so no foreign vouchers; add them when every invoice has one
         notes.append(f"tally-2-vouchers.xml has {base} only: {len(skipped)} entries in other currencies are in ledger.csv.")
     groups = {}
     for e in ledger:
@@ -248,8 +248,9 @@ def tally_files(conn, company, ledger, lines):
         elif source == "journal":
             kind = "Journal"
         else:
-            cash = next(e for e in rows if e["account_code"] == "1000" or e["account_code"].startswith("BANK-"))
-            kind = "Receipt" if cash["amount_cents"] > 0 else "Payment"
+            # None when the bank line was in another currency: here only the invoice's side is in ours
+            cash = next((e for e in rows if e["account_code"] == "1000" or e["account_code"].startswith("BANK-")), None)
+            kind = "Journal" if not cash else "Receipt" if cash["amount_cents"] > 0 else "Payment"
 
         entries = []  # (ledger name, cents, bill reference)
         for e in rows:

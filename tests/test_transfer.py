@@ -125,6 +125,23 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(totals["Output CGST"] + totals["Output SGST"], Decimal("-162.01"))
         self.assertEqual(totals["Sales"], Decimal("-900.01"))
 
+    def test_tally_takes_payments_in_another_currency(self):
+        c = self.conn
+        for currency, line_currency, amount, rate in (("USD", "INR", "82500", "84"), ("INR", "USD", "12", "0.012")):
+            acct = books.add_bank_account(c, None, {"account_number": f"1234{currency}", "bank_code": "HDFC0000001",
+                                                    "currency": line_currency}, "Asha")["id"]
+            inv = books.ingest(c, {"kind": "receivable", "party": "Blue Fern", "number": currency,
+                                   "issue_date": "2026-11-01", "currency": currency, "total": "1000"})["id"]
+            books.set_status(c, inv, "approved", "Asha")
+            txn = books.import_statement(c, acct, {"transactions": [{"date": "2026-12-01", "amount": amount}]})["ids"][0]
+            books.match_txn(c, txn, inv, rate=rate)
+        _, files = self.files(c)
+        kinds = []
+        for v in ET.fromstring(files["tally-2-vouchers.xml"]).iter("VOUCHER"):
+            kinds.append(v.get("VCHTYPE"))
+            self.assertEqual(sum(Decimal(e.findtext("AMOUNT")) for e in v.iter("ALLLEDGERENTRIES.LIST")), 0)
+        self.assertEqual(sorted(kinds), ["Journal", "Receipt", "Sales"])
+
     def test_quickbooks_open_invoices_report(self):
         report = ('Sharma Traders,,,,,\nOpen Invoices,,,,,\n"As of Dec 14, 2026",,,,,\n\n'
                   ',Date,Transaction type,Num,Due date,Amount,Open balance\n'

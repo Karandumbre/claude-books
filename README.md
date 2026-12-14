@@ -154,7 +154,8 @@ Give Claude a statement in any format (CSV, PDF, MT940, CAMT). It imports the li
 checking that they add up from the opening to the closing balance, and skips lines it has seen before. The **Bank**
 tab lists unmatched lines with suggested invoices and the reasons (invoice number in the payment text, amount equals
 the balance, name, known bank account). Click **Match** to record the payment, or ignore lines that pay no invoice
-(fees, transfers between your accounts). Money paid to an account that is not the vendor's verified one is flagged.
+(fees, transfers between your accounts). A line can pay an invoice in another currency: give the rate of the invoice
+date, and the exchange gain or loss is worked out and booked. Money paid to an account that is not the vendor's verified one is flagged.
 
 ## Ledger: profit and loss, balance sheet
 
@@ -167,7 +168,7 @@ For what no invoice covers (opening balances, depreciation, a loan, the owner pu
 drafts a journal entry and a person approves it in the **Ledger** tab. Ask Claude "profit and loss for
 this financial year" or "balance sheet at 31 March", or open the Ledger tab.
 
-Each currency is reported on its own (no exchange rates yet), and the reports are for the bookkeeper and
+Each currency is reported on its own (there is no single report in your main currency yet), and the reports are for the bookkeeper and
 accountant, not filed accounts.
 
 ```bash
@@ -261,7 +262,8 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 It tracks invoices, bills, payments and contacts, creates quotes, purchase orders, one-off and recurring invoices to send, drafts payment reminders, and matches bank statement lines to them. Peppol credit notes are not supported yet (credit notes are printed),
 and e-invoices are sent or uploaded by you: there is no direct Peppol or tax portal connection. It keeps a double-entry ledger with profit and loss and a balance
 sheet and prepares tax return data, but does not file tax returns, close years, depreciate assets on its own, or
-handle several companies. Statement matching needs the same currency on both sides (no FX), and lines
+handle several companies. Open invoices in other currencies are not revalued at year end, amounts have two decimals (so not
+the third one of Kuwaiti or Tunisian dinars), and lines
 are not fetched from the bank automatically. Line items cannot be edited in the dashboard
 (header fields and totals can).
 

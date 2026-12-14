@@ -88,7 +88,7 @@ CONTACT_FIELDS = ("name", "role", "tax_id", "email", "address", "country",
 LANGUAGES = json.loads(Path(__file__).with_name("languages.json").read_text(encoding="utf-8"))
 BANK_FIELDS = ("account_holder", "bank_name", "iban", "account_number", "bic", "bank_code", "currency")
 ACCOUNT_TYPES = ("asset", "liability", "equity", "income", "expense")
-CONTROL_ACCOUNTS = ("1100", "1200", "2000", "2100")  # the ledger view posts these itself
+CONTROL_ACCOUNTS = ("1100", "1200", "2000", "2100", "FX")  # the ledger view posts these itself
 CREDIT_TYPES = ("liability", "equity", "income")     # balances shown as credit amounts
 # What an e-invoice system returns for an issued invoice, printed on it. India: the IRP's Irn, AckNo, AckDt,
 # SignedQRCode, and e-way bill EwbNo, EwbDt, EwbValidTill. qr_image is a PNG/JPEG/SVG file of the QR code.
@@ -116,7 +116,8 @@ NEW_COLUMNS = {
                 ("debit_note_prefix", "TEXT NOT NULL DEFAULT 'DN-{year}-'"), ("next_debit_note_no", "INTEGER NOT NULL DEFAULT 1"),
                 ("locked_until", "TEXT")],
     "line_items": [("tax_rate", "REAL"), ("item_code", "TEXT"), ("unit", "TEXT")],
-    "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)")],
+    "payments": [("bank_txn_id", "INTEGER REFERENCES bank_transactions(id)"), ("bank_cents", "INTEGER"),
+                 ("invoice_rate", "REAL"), ("book_cents", "INTEGER")],
     "bank_transactions": [("account_code", "TEXT")],
 }
 
@@ -577,6 +578,9 @@ def update_invoice(conn, inv_id, fields, actor):
         return before
     if before["status"] == "approved":
         check_lock(conn, before["issue_date"], cols.get("issue_date"), inv_id=inv_id)
+    if {"currency", "kind"} & set(cols) and conn.execute(
+            "SELECT 1 FROM payments WHERE invoice_id = ? AND bank_txn_id IS NOT NULL", (inv_id,)).fetchone():
+        raise ValueError("currency, kind: a bank line is matched to this invoice; unmatch it first")
     with conn:
         if po is not False:
             link_po(conn, inv_id, po)
@@ -648,7 +652,8 @@ def set_status(conn, inv_id, status, actor):
     return get_row(conn, inv_id)
 
 
-def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None, actor="claude", bank_txn_id=None):
+def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None, actor="claude", bank_txn_id=None, fx=None):
+    """fx, from match_txn, is for a bank line in another currency: {"bank_cents", "invoice_rate", "book_cents"}."""
     actor = to_actor(actor)
     get_row(conn, inv_id)
     cents = to_cents(amount, "amount")
@@ -658,11 +663,13 @@ def add_payment(conn, inv_id, amount, paid_on=None, method=None, reference=None,
     check_lock(conn, paid_on)
     with conn:
         cur = conn.execute(
-            "INSERT INTO payments(invoice_id, paid_on, amount_cents, method, reference, bank_txn_id) VALUES (?,?,?,?,?,?)",
-            (inv_id, paid_on, cents, method or None, reference or None, bank_txn_id))
+            """INSERT INTO payments(invoice_id, paid_on, amount_cents, method, reference, bank_txn_id, bank_cents,
+                                    invoice_rate, book_cents) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (inv_id, paid_on, cents, method or None, reference or None, bank_txn_id,
+             *((fx or {}).get(k) for k in ("bank_cents", "invoice_rate", "book_cents"))))
         log(conn, actor, inv_id, "payment matched" if bank_txn_id else "payment added",
             {"payment_id": cur.lastrowid, "amount_cents": cents, "paid_on": paid_on, "method": method,
-             "reference": reference, "bank_txn_id": bank_txn_id})
+             "reference": reference, "bank_txn_id": bank_txn_id, **(fx or {})})
     return get_row(conn, inv_id)
 
 
@@ -1865,14 +1872,16 @@ def suggest_matches(conn, txn_id, limit=5):
     out = []
     kind = "receivable" if money_in else "payable"
     for inv in conn.execute(  # money in: customer invoices and refunds of vendor credit notes; out: the reverse
-            """SELECT *, ABS(balance_cents) AS open_cents FROM invoice_view WHERE status = 'approved' AND currency = ?
+            """SELECT *, ABS(balance_cents) AS open_cents FROM invoice_view WHERE status = 'approved'
                AND ((kind = ? AND balance_cents > 0) OR (kind <> ? AND doc_type = 'credit_note' AND balance_cents < 0))""",
-            (t["currency"], kind, kind)):
+            (kind, kind)):
         score, why, warn = 0, [], []
         number = norm_name(inv["number"])
         if len(number) >= 3 and number in text:
             score += 50; why.append("invoice number is in the payment text")
-        if inv["open_cents"] == t["unmatched_cents"]:
+        if inv["currency"] != t["currency"]:
+            why.append("in another currency")
+        elif inv["open_cents"] == t["unmatched_cents"]:
             score += 30; why.append("amount equals the open balance")
         if similar_names(t["counterparty"], inv["party"]):
             score += 20; why.append("name matches")
@@ -1892,8 +1901,7 @@ def suggest_matches(conn, txn_id, limit=5):
 def get_txn_detail(conn, txn_id):
     return {"transaction": get_txn(conn, txn_id),
             "payments": [dict(r) for r in conn.execute(
-                """SELECT pm.*, i.number, i.kind, p.name AS party FROM payments pm
-                   JOIN invoices i ON i.id = pm.invoice_id JOIN parties p ON p.id = i.party_id
+                """SELECT pm.*, p.name AS party FROM payment_view pm JOIN parties p ON p.id = pm.party_id
                    WHERE pm.bank_txn_id = ? ORDER BY pm.id""", (txn_id,))],
             "suggestions": suggest_matches(conn, txn_id)}
 
@@ -1905,8 +1913,41 @@ def list_txns(conn, open_only=True):
     return [dict(r) for r in conn.execute(sql + " ORDER BY booked_on DESC, id DESC")]
 
 
-def match_txn(conn, txn_id, inv_id, amount=None, actor="claude"):
-    """Record a statement line (or part of it) as payment of an invoice."""
+def exchange(conn, t, inv, open_cents, amount, line_amount, rate):
+    """Work out a payment in another currency. Returns (cents paid of the invoice, fx for add_payment)."""
+    pair = f"1 {inv['currency']} = ? {t['currency']}"
+    used = conn.execute("SELECT invoice_rate FROM payment_view WHERE invoice_id = ? AND paid_currency = ? AND bank_cents IS NOT NULL",
+                        (inv["id"], t["currency"])).fetchone()
+    if rate in (None, ""):
+        if not used:
+            raise ValueError(f"rate: the line is in {t['currency']}, the invoice in {inv['currency']}. "
+                             f"Give the rate of the invoice date, {inv['issue_date']}: {pair}")
+        rate = used[0]
+    try:
+        rate = Decimal(str(rate).strip())
+    except InvalidOperation:
+        raise ValueError(f"rate: not a plain number: {rate!r} ({pair}, like 0.92)")
+    if not rate.is_finite() or rate <= 0:
+        raise ValueError(f"rate: must be more than zero ({pair})")
+    if used and float(rate) != used[0]:
+        raise ValueError(f"rate: an earlier payment of this invoice used {used[0]:g}; use that, or unmatch it first")
+    cents = open_cents if amount in (None, "") else to_cents(amount, "amount")
+    bank = t["unmatched_cents"] if line_amount in (None, "") else to_cents(line_amount, "line_amount")
+    if cents <= 0 or bank <= 0:
+        raise ValueError("nothing left to match: the line or the invoice is already fully matched")
+    book = round_cents(cents * rate, "rate")
+    if not book:
+        raise ValueError(f"rate: too small ({pair})")
+    if (amount in (None, "") or line_amount in (None, "")) and abs(bank - book) * 10 > book:
+        raise ValueError(f"{inv['currency']} {cents / 100:,.2f} at that rate is {t['currency']} {book / 100:,.2f}, but the line has "
+                         f"{t['currency']} {bank / 100:,.2f}. Check the rate ({pair}). If the line pays only a part, or more than "
+                         "this invoice, give both amounts")
+    return cents, {"bank_cents": bank, "invoice_rate": float(rate), "book_cents": book}
+
+
+def match_txn(conn, txn_id, inv_id, amount=None, actor="claude", line_amount=None, rate=None):
+    """Record a statement line (or part of it) as payment of an invoice. amount is in the invoice's currency. If the
+    line has another one, line_amount is the part of the line used (default: all) and rate that of the invoice date."""
     t, inv = get_txn(conn, txn_id), get_row(conn, inv_id)
     refund = inv["doc_type"] == "credit_note"
     if t["state"] == "ignored":
@@ -1920,17 +1961,22 @@ def match_txn(conn, txn_id, inv_id, amount=None, actor="claude"):
         open_cents = min(inv["total_cents"] - inv["paid_cents"], -get_row(conn, inv["original_id"])["balance_cents"])
     if inv["status"] != "approved":
         raise ValueError("only approved invoices can be matched")
+    fx = None
     if inv["currency"] != t["currency"]:
-        raise ValueError(f"currency: the line is in {t['currency']}, the invoice in {inv['currency']}")
-    cents = to_cents(amount, "amount") if amount not in (None, "") else min(t["unmatched_cents"], open_cents)
+        cents, fx = exchange(conn, t, inv, open_cents, amount, line_amount, rate)
+    elif line_amount not in (None, "") or rate not in (None, ""):
+        raise ValueError(f"rate, line_amount: only when the currencies differ; both are in {t['currency']}")
+    else:
+        cents = to_cents(amount, "amount") if amount not in (None, "") else min(t["unmatched_cents"], open_cents)
+    used = fx["bank_cents"] if fx else cents  # of the line
     if not cents or cents <= 0:
         raise ValueError("nothing left to match: the line or the invoice is already fully matched")
-    if cents > t["unmatched_cents"]:
+    if used > t["unmatched_cents"]:
         raise ValueError(f"amount: only {t['unmatched_cents'] / 100:.2f} of this line is unmatched")
     if cents > open_cents:
         raise ValueError(f"amount: only {open_cents / 100:.2f} is open on it")
     add_payment(conn, inv_id, Decimal(cents) / 100, t["booked_on"], "bank",
-                t["reference"] or t["description"], actor, bank_txn_id=txn_id)
+                t["reference"] or t["description"], actor, bank_txn_id=txn_id, fx=fx)
     return get_txn_detail(conn, txn_id)
 
 
@@ -2810,7 +2856,7 @@ def get_invoice(conn, inv_id):
         "share": share(conn, row, pay_to),
         "lines": q("SELECT * FROM line_items WHERE invoice_id = ? ORDER BY id"),
         "checks": q("SELECT * FROM invoice_checks WHERE invoice_id = ? ORDER BY result = 'pass', result = 'warn', id"),
-        "payments": q("SELECT * FROM payments WHERE invoice_id = ? ORDER BY paid_on, id"),
+        "payments": q("SELECT * FROM payment_view WHERE invoice_id = ? ORDER BY paid_on, id"),
         "history": q("SELECT * FROM audit_log WHERE invoice_id = ? ORDER BY id DESC"),
         "reminder": reminder(conn, row),
         "original": (dict(conn.execute("SELECT id, number, issue_date, total_cents FROM invoices WHERE id = ?",
@@ -2949,7 +2995,10 @@ def main(argv=None):
     p = sub.add_parser("statement"); p.add_argument("account", type=int, help="id of your bank account")
     p.add_argument("file", help="JSON, or -")
     p = sub.add_parser("txns"); p.add_argument("--all", action="store_true", help="include matched and ignored lines")
-    p = sub.add_parser("match"); p.add_argument("txn", type=int); p.add_argument("invoice", type=int); p.add_argument("--amount")
+    p = sub.add_parser("match"); p.add_argument("txn", type=int); p.add_argument("invoice", type=int)
+    p.add_argument("--amount", help="in the invoice's currency")
+    p.add_argument("--line-amount", help="when the currencies differ: how much of the line pays it")
+    p.add_argument("--rate", help="when the currencies differ: 1 of the invoice's currency in the line's, on the invoice date")
     p = sub.add_parser("ignore"); p.add_argument("txn", type=int)
     g = p.add_mutually_exclusive_group(required=True); g.add_argument("--note"); g.add_argument("--undo", action="store_true")
     p.add_argument("--account", help="ledger account for the line, e.g. bank fees (default 1900 Suspense)")
@@ -3108,7 +3157,7 @@ def main(argv=None):
             elif a.cmd == "txns":
                 out = [{**t, "suggestions": suggest_matches(conn, t["id"], 3)} for t in list_txns(conn, not a.all)]
             elif a.cmd == "match":
-                out = match_txn(conn, a.txn, a.invoice, a.amount, a.actor)
+                out = match_txn(conn, a.txn, a.invoice, a.amount, a.actor, a.line_amount, a.rate)
             elif a.cmd == "ignore":
                 out = set_txn_ignored(conn, a.txn, None if a.undo else a.note, a.actor, a.account)
             elif a.cmd == "accounts":

@@ -139,13 +139,17 @@ const money = (c, cur) => {
 };
 const docType = i => T({credit_note: "Credit note", debit_note: "Debit note"}[i.doc_type]
   || (i.kind === "receivable" ? "Invoice" : i.side_check === "receipt" ? "Receipt" : "Bill"));
+// A payment from a bank line in another currency: what the bank moved, both rates, and the difference.
+const fxNote = p => p.bank_cents == null ? "" : H`<div class="bar" style="margin:2px 0 0;white-space:normal">${esc(p.paid_currency)} ${dec(p.bank_cents)} ·
+  ${T("rate {0}, on the invoice date {1}", +(p.bank_cents / p.amount_cents).toPrecision(6), p.invoice_rate)}${p.fx_gain_cents
+    ? " · " + T(p.fx_gain_cents > 0 ? "exchange gain {0}" : "exchange loss {0}", money(Math.abs(p.fx_gain_cents), p.paid_currency)) : ""}</div>`;
 const flags = text => esc(String(text ?? "").split("; ").map(f => {
   const m = f.match(/^(no tax rules saved for )([A-Z]{2})( yet, so tax was not checked)$/);
   return m ? T(`${m[1]}{0}${m[3]}`, m[2]) : T(f);
 }).join("; "));
 const today = () => new Date().toLocaleDateString("en-CA");
 // Accounts an invoice or bank line can go to; control and bank accounts are posted automatically.
-const postable = () => (state.accounts || []).filter(a => !["1100", "1200", "2000", "2100"].includes(a.code) && !a.code.startsWith("BANK-"));
+const postable = () => (state.accounts || []).filter(a => !["1100", "1200", "2000", "2100", "FX"].includes(a.code) && !a.code.startsWith("BANK-"));
 const accountSelect = (name, value, blank) => H`<select name="${name}"><option value="">${esc(T(blank))}</option>
   ${postable().map(a => H`<option value="${esc(a.code)}"${a.code === value ? " selected" : ""}>${esc(a.code)} ${esc(T(a.name))}</option>`).join("")}</select>`;
 
@@ -460,7 +464,7 @@ function renderDetail(d) {
 
     ${i.issue_state === "draft" ? "" : H`    <h2>Payments · balance ${money(i.balance_cents, i.currency)}</h2>
     ${d.payments.length ? H`<div class="table-wrap"><table><thead><tr><th>Date</th><th class="num">Amount</th><th>Method</th><th>Ref</th><th></th></tr></thead><tbody>
-      ${d.payments.map(p => H`<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}</td><td>${esc(p.method)}</td>
+      ${d.payments.map(p => H`<tr><td>${esc(p.paid_on)}</td><td class="num">${money(p.amount_cents, i.currency)}${fxNote(p)}</td><td>${esc(p.method)}</td>
         <td>${esc(p.reference)}</td><td><button class="link" data-del-payment="${p.id}" aria-label="Remove payment of ${dec(p.amount_cents)}">remove</button></td></tr>`).join("")}
       </tbody></table></div>` : ""}
     <form class="grid" id="pay" style="margin-top:8px">
@@ -744,8 +748,9 @@ async function openTxn(id) {
 async function renderTxn(d) {
   const t = d.transaction, aside = $("#detail"), kind = t.amount_cents > 0 ? "receivable" : "payable";
   state.txn = t.id; state.id = state.contact = state.order = null; showPanel();
-  const open = t.state === "ignored" || t.state === "matched" ? [] :
-    (await api(`/api/invoices?status=approved&kind=${kind}&open=1`)).filter(i => i.currency === t.currency);
+  const open = t.state === "ignored" || t.state === "matched" ? [] : await api(`/api/invoices?status=approved&kind=${kind}&open=1`);
+  open.push(...d.suggestions.map(s => s.invoice).filter(s => !open.some(i => i.id === s.id)));  // credit notes to refund
+  open.sort((a, b) => (b.currency === t.currency) - (a.currency === t.currency));
   aside.innerHTML = H`
     <div style="display:flex;justify-content:space-between;align-items:start;gap:8px">
       <div><strong>${T(t.amount_cents > 0 ? "Money in" : "Money out")} · ${money(Math.abs(t.amount_cents), t.currency)}</strong><br>
@@ -759,8 +764,8 @@ async function renderTxn(d) {
       <div class="actions"><button class="btn" id="unignore">Undo ignore</button></div>` : ""}
 
     ${d.payments.length ? H`<h2>Matched to</h2><div class="table-wrap"><table><tbody>${d.payments.map(p => H`<tr>
-      <td><button class="link" data-id="${p.invoice_id}">${esc(p.number)}</button> · ${esc(p.party)}</td>
-      <td class="num">${money(p.amount_cents, t.currency)}</td>
+      <td><button class="link" data-id="${p.invoice_id}">${esc(p.number)}</button> · ${esc(p.party)}${fxNote(p)}</td>
+      <td class="num">${money(p.amount_cents, p.currency)}</td>
       <td><button class="link" data-del-payment="${p.id}" aria-label="Unmatch ${esc(p.number)}">unmatch</button></td></tr>`).join("")}
       </tbody></table></div>` : ""}
 
@@ -776,8 +781,11 @@ async function renderTxn(d) {
       </div>`).join("") : H`<p class="bar">No likely match. Pick one below, or ignore the line if it pays no invoice.</p>`}
       ${open.length ? H`<form class="grid" id="match" style="margin-top:8px">
         <label class="wide">${T(kind === "receivable" ? "Other open invoice" : "Other open bill")}<select name="invoice_id" required><option value="">Choose…</option>
-          ${open.map(i => H`<option value="${i.id}">${esc(i.number)} · ${esc(i.party)} · ${T("{0} open", dec(i.balance_cents))}</option>`).join("")}</select></label>
-        <label>Amount (blank: as much as fits)<input name="amount" inputmode="decimal"></label>
+          ${open.map(i => H`<option value="${i.id}">${esc(i.number)} · ${esc(i.party)} · ${T("{0} open", money(Math.abs(i.balance_cents), i.currency))}</option>`).join("")}</select></label>
+        <label><span id="amount-label">${T("Amount (blank: as much as fits)")}</span><input name="amount" inputmode="decimal"></label>
+        <label class="fx" hidden><span id="rate-label"></span><input name="rate" inputmode="decimal" placeholder="e.g. 0.92"></label>
+        <label class="fx" hidden>${T("{0} of this line used (blank: all of it)", esc(t.currency))}<input name="line_amount" inputmode="decimal"></label>
+        <p class="bar wide fx" hidden style="margin:0">Other currency: use the rate you booked the invoice at, such as the central bank's. The difference is booked as an exchange gain or loss.</p>
         <div class="actions wide"><button class="btn" type="submit">Match</button></div></form>` : ""}
       <form class="grid" id="ignore" style="margin-top:12px">
         <label class="wide">Pays no invoice? Say what it is<input name="note" required placeholder="e.g. bank fee, transfer between own accounts"></label>
@@ -785,7 +793,18 @@ async function renderTxn(d) {
         <div class="actions wide"><button class="btn" type="submit">Ignore line</button></div></form>` : ""}`;
   $("#close").onclick = closePanel;
   const post = (path, body, msg) => write(`/api/transactions/${t.id}/${path}`, body, msg, renderTxn);
-  aside.querySelectorAll("[data-match]").forEach(b => b.onclick = () => post("match", { invoice_id: b.dataset.match }, "Matched"));
+  aside.querySelectorAll("[data-match]").forEach(b => b.onclick = () => {
+    if (open.find(i => i.id === Number(b.dataset.match)).currency === t.currency) return post("match", { invoice_id: b.dataset.match }, "Matched");
+    $("#match").invoice_id.value = b.dataset.match; chosen(); $("#match").rate.focus();  // a rate is needed first
+  });
+  const chosen = () => {
+    const form = $("#match"), i = open.find(x => x.id === Number(form.invoice_id.value)), fx = !!i && i.currency !== t.currency;
+    form.querySelectorAll(".fx").forEach(e => e.hidden = !fx);
+    if (!fx) form.rate.value = form.line_amount.value = "";
+    $("#amount-label").textContent = fx ? T("{0} of the invoice paid (blank: all that is open)", i.currency) : T("Amount (blank: as much as fits)");
+    if (fx) $("#rate-label").textContent = T("1 {0} in {1} on the invoice date, {2}", i.currency, t.currency, i.issue_date);
+  };
+  if ($("#match")) $("#match").invoice_id.onchange = chosen;
   if ($("#match")) $("#match").onsubmit = e => { e.preventDefault(); post("match", Object.fromEntries(new FormData(e.target)), "Matched"); };
   if ($("#ignore")) $("#ignore").onsubmit = e => { e.preventDefault(); post("ignore", { note: e.target.note.value, account: e.target.account.value }, "Line ignored"); };
   if ($("#unignore")) $("#unignore").onclick = () => post("ignore", { note: "" }, "Ignore undone");

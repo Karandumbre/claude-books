@@ -189,7 +189,11 @@ CREATE TABLE IF NOT EXISTS payments (
   method       TEXT,
   reference    TEXT,
   created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  bank_txn_id  INTEGER REFERENCES bank_transactions(id)  -- set when matched to a bank statement line
+  bank_txn_id  INTEGER REFERENCES bank_transactions(id),  -- set when matched to a bank statement line
+  -- Only when the bank line is in another currency than the invoice. All three are in, or into, the line's currency:
+  bank_cents   INTEGER,  -- how much of the line paid it
+  invoice_rate REAL,     -- what 1 of the invoice's currency was worth on the invoice date
+  book_cents   INTEGER   -- amount_cents at that rate; bank_cents minus this is the exchange gain or loss
 );
 
 -- Lines from your own bank statements. Claude reads the statement (CSV, PDF, MT940, CAMT, ...) and imports them.
@@ -234,7 +238,10 @@ INSERT OR IGNORE INTO ledger_accounts(code, name, type, system) VALUES
   ('3000', 'Opening balances', 'equity', 1),
   ('3100', 'Retained earnings', 'equity', 0),
   ('4000', 'Sales', 'income', 1),
-  ('5000', 'Purchases and expenses', 'expense', 1);
+  ('5000', 'Purchases and expenses', 'expense', 1),
+  -- What one currency gave and another received. At the invoices' rates its balances add up to zero.
+  ('FX', 'Exchanged between currencies', 'asset', 1),
+  ('FX-DIFF', 'Exchange gains and losses', 'expense', 1);
 
 -- Manual journal entries: opening balances, depreciation, corrections. Claude may draft them;
 -- only approved ones count, and only a person approves. Each must balance per currency.
@@ -383,14 +390,26 @@ SELECT substr(issue_date, 1, 7) AS month, kind, currency,
 FROM invoice_view WHERE status = 'approved'
 GROUP BY 1, 2, 3;
 
+-- Payments with what really moved at the bank: paid_cents in paid_currency (the invoice's, unless the bank line it is
+-- matched to has another). direction is 1 for money in, -1 for money out. fx_gain_cents is in paid_currency; a loss is < 0.
+DROP VIEW IF EXISTS payment_view;
+CREATE VIEW payment_view AS
+SELECT pm.*, i.kind, i.doc_type, i.number, i.party_id, i.currency, i.status AS invoice_status, t.account_id,
+       CASE WHEN pm.bank_cents IS NULL THEN i.currency ELSE t.currency END AS paid_currency,
+       COALESCE(pm.bank_cents, pm.amount_cents) AS paid_cents,
+       CASE WHEN (i.kind = 'receivable') = (i.doc_type <> 'credit_note') THEN 1 ELSE -1 END AS direction,
+       CASE WHEN (i.kind = 'receivable') = (i.doc_type <> 'credit_note') THEN 1 ELSE -1 END
+         * (pm.bank_cents - pm.book_cents) AS fx_gain_cents
+FROM payments pm JOIN invoices i ON i.id = pm.invoice_id LEFT JOIN bank_transactions t ON t.id = pm.bank_txn_id;
+
 -- Cash actually moved per month: receivable payments are money in, payable payments money out; refunds of
 -- credit notes count against them.
 DROP VIEW IF EXISTS monthly_cash;
 CREATE VIEW monthly_cash AS
-SELECT substr(pm.paid_on, 1, 7) AS month, i.kind, i.currency,
-       SUM(CASE i.doc_type WHEN 'credit_note' THEN -pm.amount_cents ELSE pm.amount_cents END) AS paid_cents  -- refunds
-FROM payments pm JOIN invoices i ON i.id = pm.invoice_id
-WHERE i.status = 'approved'
+SELECT substr(paid_on, 1, 7) AS month, kind, paid_currency AS currency,
+       SUM(CASE doc_type WHEN 'credit_note' THEN -paid_cents ELSE paid_cents END) AS paid_cents  -- refunds
+FROM payment_view
+WHERE invoice_status = 'approved'
 GROUP BY 1, 2, 3;
 
 -- Bank statement lines with how much of each is matched to invoices.
@@ -405,7 +424,7 @@ SELECT t.*, COALESCE(ba.iban, ba.account_number) AS account, ba.bank_name,
        ELSE 'matched' END AS state
 FROM bank_transactions t
 JOIN bank_accounts ba ON ba.id = t.account_id
-LEFT JOIN (SELECT bank_txn_id, SUM(amount_cents) AS cents FROM payments
+LEFT JOIN (SELECT bank_txn_id, SUM(COALESCE(bank_cents, amount_cents)) AS cents FROM payments
            WHERE bank_txn_id IS NOT NULL GROUP BY bank_txn_id) m ON m.bank_txn_id = t.id;
 
 -- Every account, including one per bank account of our company.
@@ -417,24 +436,24 @@ SELECT 'BANK-' || id, 'Bank ' || COALESCE(bank_name || ' ', '') || COALESCE(iban
 FROM bank_accounts WHERE party_id IS NULL;
 
 -- The double-entry ledger, worked out from the books: debits > 0, credits < 0.
--- Every source posts balanced amounts in one currency, so each currency balances on its own.
+-- Every source posts balanced amounts per currency, so each currency balances on its own.
 --   approved invoice   receivable: AR / sales + output tax     payable: expense + input tax / AP
 --                      a credit note posts the reverse, and a refund of one the reverse of a payment
 --   payment            to BANK-<id> when matched to a bank line, else 1000 Cash
+--                      paid in another currency: the invoice's currency goes through FX at the amount paid, the bank's
+--                      at the rate of the invoice date, and the rest of what the bank moved is in FX-DIFF
 --   bank line          the part not matched to a payment, against its account or 1900 Suspense
 --   approved journal   as entered
 DROP VIEW IF EXISTS ledger;
 CREATE VIEW ledger AS
 WITH inv AS (SELECT *, CASE doc_type WHEN 'credit_note' THEN -1 ELSE 1 END AS sg FROM invoices WHERE status = 'approved'),
-pay AS (SELECT pm.*, i.kind, i.currency, i.number, i.sg, t.account_id
-        FROM payments pm JOIN inv i ON i.id = pm.invoice_id
-        LEFT JOIN bank_transactions t ON t.id = pm.bank_txn_id),
+pay AS (SELECT * FROM payment_view WHERE invoice_status = 'approved'),
 bank_rest AS (  -- the signed part of each bank line that no payment on an approved invoice explains
   SELECT t.id, t.booked_on, t.currency, t.account_id, t.account_code,
          COALESCE(t.ignored_note, t.counterparty, t.description) AS memo,
          t.amount_cents - (CASE WHEN t.amount_cents > 0 THEN 1 ELSE -1 END) * COALESCE(m.cents, 0) AS rest
   FROM bank_transactions t
-  LEFT JOIN (SELECT bank_txn_id, SUM(amount_cents) AS cents FROM pay GROUP BY bank_txn_id) m ON m.bank_txn_id = t.id),
+  LEFT JOIN (SELECT bank_txn_id, SUM(paid_cents) AS cents FROM pay GROUP BY bank_txn_id) m ON m.bank_txn_id = t.id),
 rows AS (
   SELECT issue_date AS entry_date, 'invoice' AS source, id AS source_id, number AS memo, currency,
          CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END AS account_code,
@@ -448,13 +467,17 @@ rows AS (
          CASE kind WHEN 'receivable' THEN '2100' ELSE '1200' END,
          sg * CASE kind WHEN 'receivable' THEN -tax_cents ELSE tax_cents END FROM inv
   UNION ALL
-  SELECT paid_on, 'payment', id, number, currency,
-         COALESCE('BANK-' || account_id, '1000'),
-         sg * CASE kind WHEN 'receivable' THEN amount_cents ELSE -amount_cents END FROM pay
+  SELECT paid_on, 'payment', id, number, paid_currency,
+         COALESCE('BANK-' || account_id, '1000'), direction * paid_cents FROM pay
   UNION ALL
   SELECT paid_on, 'payment', id, number, currency,
-         CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END,
-         sg * CASE kind WHEN 'receivable' THEN -amount_cents ELSE amount_cents END FROM pay
+         CASE kind WHEN 'receivable' THEN '1100' ELSE '2000' END, -direction * amount_cents FROM pay
+  UNION ALL
+  SELECT paid_on, 'payment', id, number, currency, 'FX', direction * amount_cents FROM pay WHERE bank_cents IS NOT NULL
+  UNION ALL
+  SELECT paid_on, 'payment', id, number, paid_currency, 'FX', -direction * book_cents FROM pay WHERE bank_cents IS NOT NULL
+  UNION ALL
+  SELECT paid_on, 'payment', id, number, paid_currency, 'FX-DIFF', -fx_gain_cents FROM pay WHERE bank_cents IS NOT NULL
   UNION ALL
   SELECT booked_on, 'bank', id, memo, currency, 'BANK-' || account_id, rest FROM bank_rest
   UNION ALL

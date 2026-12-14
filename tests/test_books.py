@@ -598,6 +598,100 @@ class StatementTest(unittest.TestCase):
         self.assertEqual(cli(["--db", str(self.db), "ignore", str(txn), "--note", "rest is a deposit"]), 0)
 
 
+class ExchangeTest(unittest.TestCase):
+    """A USD invoice and a EUR bank account."""
+    tearDown = BooksTest.tearDown
+
+    def setUp(self):
+        BooksTest.setUp(self)
+        self.acct = books.add_bank_account(self.conn, None, {"iban": IBAN_B, "currency": "EUR"}, "Karan")["id"]
+
+    def doc(self, kind, number, total="1000", **extra):
+        self.conn.execute("INSERT INTO parties(name) VALUES ('Blue Fern') ON CONFLICT DO NOTHING")
+        pid = self.conn.execute("SELECT id FROM parties").fetchone()[0]
+        row = {"kind": kind, "party_id": pid, "number": number, "issue_date": "2026-11-01", "currency": "USD",
+               "subtotal_cents": int(total) * 100, "total_cents": int(total) * 100, "status": "approved", **extra}
+        c = self.conn.execute(f"INSERT INTO invoices({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+        self.conn.commit()
+        return c.lastrowid
+
+    def line(self, amount, **extra):
+        return books.import_statement(self.conn, self.acct, {"transactions": [
+            {"date": "2026-12-01", "amount": amount, **extra}]})["ids"][0]
+
+    def ledger(self):
+        """{(account, currency): cents}, after checking that every source balances per currency."""
+        self.assertEqual(self.conn.execute("SELECT * FROM (SELECT SUM(amount_cents) AS s FROM ledger "
+                                           "GROUP BY source, source_id, currency) WHERE s <> 0").fetchall(), [])
+        return {(r[0], r[1]): r[2] for r in self.conn.execute(
+            "SELECT account_code, currency, SUM(amount_cents) FROM ledger GROUP BY 1, 2 HAVING SUM(amount_cents) <> 0")}
+
+    def test_usd_invoice_paid_into_eur_account(self):
+        inv, txn = self.doc("receivable", "INV-77"), self.line("910", description="INV-77")
+        self.assertEqual(books.suggest_matches(self.conn, txn)[0]["invoice"]["id"], inv)
+        with self.assertRaisesRegex(ValueError, "rate of the invoice date, 2026-11-01: 1 USD = [?] EUR"):
+            books.match_txn(self.conn, txn, inv)
+        d = books.match_txn(self.conn, txn, inv, rate="0.92")
+        p = d["payments"][0]
+        self.assertEqual((d["transaction"]["state"], p["bank_cents"], p["invoice_rate"], p["fx_gain_cents"]),
+                         ("matched", 91000, 0.92, -1000))
+        self.assertEqual(books.get_row(self.conn, inv)["payment_state"], "paid")
+        bank = f"BANK-{self.acct}"
+        self.assertEqual(self.ledger(), {(bank, "EUR"): 91000, ("FX", "EUR"): -92000, ("FX-DIFF", "EUR"): 1000,
+                                         ("FX", "USD"): 100000, ("4000", "USD"): -100000})
+        cash = books.summary(self.conn)["monthly_cash"][0]
+        self.assertEqual((cash["currency"], cash["paid_cents"]), ("EUR", 91000))  # what the bank moved
+        with self.assertRaisesRegex(ValueError, "unmatch it first"):
+            books.update_invoice(self.conn, inv, {"currency": "EUR"}, "Priya")
+        books.delete_payment(self.conn, p["id"], "Priya")
+        self.assertEqual(self.ledger(), {(bank, "EUR"): 91000, ("1900", "EUR"): -91000,
+                                         ("1100", "USD"): 100000, ("4000", "USD"): -100000})
+
+    def test_gain_or_loss_in_each_direction(self):
+        for n, (kind, doc_type, amount, gain) in enumerate((
+                ("receivable", "invoice", "930", 1000), ("payable", "invoice", "-910", 1000), ("payable", "invoice", "-930", -1000),
+                ("receivable", "credit_note", "-930", -1000), ("payable", "credit_note", "930", 1000))):
+            with self.subTest(kind=kind, doc_type=doc_type, amount=amount):
+                inv = self.doc(kind, f"N-{n}", doc_type=doc_type)
+                d = books.match_txn(self.conn, self.line(amount, description=f"line {n}"), inv, rate="0.92")
+                self.assertEqual((d["transaction"]["state"], d["payments"][0]["fx_gain_cents"]), ("matched", gain))
+                self.assertEqual(books.get_row(self.conn, inv)["balance_cents"], 0)
+                self.ledger()
+
+    def test_parts_and_several_invoices(self):
+        a, b, txn = self.doc("receivable", "A"), self.doc("receivable", "B"), self.line("1365")
+        with self.assertRaisesRegex(ValueError, "give both amounts"):  # 1365 would hide a 445 "gain"
+            books.match_txn(self.conn, txn, a, rate="0.92")
+        books.match_txn(self.conn, txn, a, rate="0.92", line_amount="910")
+        self.assertEqual(books.get_txn(self.conn, txn)["unmatched_cents"], 45500)
+        with self.assertRaisesRegex(ValueError, "only 455.00"):
+            books.match_txn(self.conn, txn, b, "500", rate="0.92", line_amount="456")
+        books.match_txn(self.conn, txn, b, "500", rate="0.92")
+        self.assertEqual((books.get_txn(self.conn, txn)["state"], books.get_row(self.conn, b)["balance_cents"]), ("matched", 50000))
+        rest = self.line("450")
+        with self.assertRaisesRegex(ValueError, "earlier payment of this invoice used 0.92"):
+            books.match_txn(self.conn, rest, b, rate="0.95")
+        with self.assertRaisesRegex(ValueError, "only 500.00 is open"):
+            books.match_txn(self.conn, rest, b, "501", line_amount="450")
+        books.match_txn(self.conn, rest, b)  # the earlier rate is used again
+        self.assertEqual(self.ledger()[("FX", "EUR")], -2 * 92000)
+
+    def test_bad_rates(self):
+        inv, txn = self.doc("receivable", "A"), self.line("920")
+        for rate in ("x", "nan", "0", "-1", "inf", "1.09", "0.00000001", "1e30"):  # 1.09: the wrong way round
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                books.match_txn(self.conn, txn, inv, rate=rate)
+        with self.assertRaisesRegex(ValueError, "only when the currencies differ"):
+            books.match_txn(self.conn, txn, self.doc("receivable", "E", "920", currency="EUR"), rate="1")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0], 0)
+
+    def test_cli(self):
+        inv, txn = self.doc("receivable", "A"), self.line("455")
+        self.assertEqual(cli(["--db", str(self.db), "match", str(txn), str(inv), "--amount", "500", "--line-amount", "455",
+                              "--rate", "0.92"]), 0)
+        self.assertEqual(books.get_row(self.conn, inv)["balance_cents"], 50000)
+
+
 class LedgerTest(unittest.TestCase):
     tearDown = BooksTest.tearDown
 

@@ -382,7 +382,13 @@ When the user gives you a bank statement (CSV export, PDF, MT940 or CAMT file, o
    own accounts without an account: both sides land in Suspense and cancel out. Matching records a payment on the invoice; removing that payment
    unmatches the line.
 
-Only approved invoices in the same currency can be matched.
+Only approved invoices can be matched. When the line is in another currency than the invoice (a USD invoice paid into
+a EUR account), add the rate of the **invoice date**, as 1 of the invoice's currency in the line's:
+`books.py match TXN_ID INVOICE_ID --rate 0.92`. Use the rate the bookkeeper books invoices at; if they have none, look up
+the central bank's (ECB, RBI, ...) for that date, and say which rate and source you used. Never guess one or take today's.
+The difference with what the bank moved is booked as an exchange gain or loss; tell the user how much. For a part payment,
+or a line that pays several invoices, give both sides: `--amount 500.00` (invoice's currency) and `--line-amount 455.00`
+(line's currency). A fee the bank took off before paying out is part of that loss; mention it if the statement shows one.
 
 ## The ledger and tax returns
 
@@ -470,7 +476,7 @@ not included (and how many there are).
 - `aging`: open balances of approved invoices per kind and currency, in buckets
   current_cents, d1_30_cents, d31_60_cents, d61_90_cents, d90_plus_cents, plus open_cents, open_invoices.
 - `monthly_billed`: month, kind, currency, invoices, billed_cents.
-- `monthly_cash`: month, kind, currency, paid_cents (receivable = money in, payable = money out).
+- `monthly_cash`: month, kind, currency the bank moved, paid_cents (receivable = money in, payable = money out).
 - `ledger` and `chart`: see `reference/ledger.md`. Prefer `books.py report` for profit and loss and the balance sheet.
 - Tables: `company`, `country_rules`, `invoice_checks`, `parties` (contacts), `bank_accounts` (party_id empty = ours; status unverified, verified,
   retired), `invoices` (pay_to_account_id), `line_items`, `payments`, `audit_log` (who changed what, when, in UTC).
