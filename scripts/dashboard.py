@@ -179,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, books.issue_invoice(conn, int(m[1]), actor))
             if m := re.fullmatch(r"/api/invoices/(\d+)/sent", path):
                 return self.send(200, books.mark_sent(conn, int(m[1]), body.get("to"), actor))
+            if m := re.fullmatch(r"/api/invoices/(\d+)/paylink", path):
+                return self.send(200, books.set_payment_link(conn, int(m[1]), body.get("url"), actor))
             if m := re.fullmatch(r"/api/invoices/(\d+)/reminded", path):
                 return self.send(200, books.mark_reminded(conn, int(m[1]), body.get("to"), actor))
             if m := re.fullmatch(r"/api/recurring/(\d+)/(pause|resume)", path):

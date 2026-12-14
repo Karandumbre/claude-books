@@ -442,6 +442,10 @@ function renderDetail(d) {
     e.preventDefault();
     write(`/api/invoices/${i.id}/sent`, { to: e.target.to.value }, "Marked as sent");
   };
+  if ($("#paylink")) $("#paylink").onsubmit = e => {
+    e.preventDefault();
+    write(`/api/invoices/${i.id}/paylink`, { url: e.target.url.value }, "Payment link saved");
+  };
   if ($("#reminded")) $("#reminded").onsubmit = e => {
     e.preventDefault();
     write(`/api/invoices/${i.id}/reminded`, { to: e.target.to.value }, "Reminder recorded");
@@ -519,6 +523,7 @@ function bankCard(b, actions = true) {
     <div style="display:flex;justify-content:space-between;gap:8px">
       <span class="num-id">${b.iban ? groupIban(b.iban) : esc(b.account_number) + (b.bank_code ? " · " + esc(b.bank_code) : "")}</span>
       <span class="pill ${pill}">${esc(b.status)}</span></div>
+    ${b.upi_id ? `<div>UPI <span class="num-id">${esc(b.upi_id)}</span></div>` : ""}
     <div class="bar" style="margin:2px 0 0">${[b.account_holder, b.bank_name, b.bic, b.currency].filter(Boolean).map(esc).join(" · ")}
       ${b.source === "invoice" ? " · read from an invoice" : ""}</div>
     ${b.status === "verified" ? `<div class="bar" style="margin:2px 0 0">Verified by ${esc(b.verified_by)} on ${esc(b.verified_at)}: ${esc(b.verify_note)}</div>` : ""}
@@ -547,6 +552,9 @@ function bankSection(accounts, partyId) {
         <label>Currency<input name="currency"></label>
         <label>Bank name<input name="bank_name"></label>
         <label>Account holder<input name="account_holder"></label>
+        ${partyId ? "" : `<label class="wide">UPI ID (India): prints a QR code to pay on your invoices. For an account already
+          listed, enter its number and code again with the UPI ID, then verify it again.
+          <input name="upi_id" autocomplete="off" placeholder="name@bank"></label>`}
         <div class="actions wide"><button class="btn" type="submit">Add (starts unverified)</button></div>
       </form></details>`;
 }
@@ -645,7 +653,11 @@ function ownInvoiceHtml(d) {
     ${i.status !== "rejected" ? `<form class="grid" id="sent" style="margin-top:8px">
       <label class="wide">Sent to (save the PDF, attach it to the email, then record it here)
         <input name="to" type="email" value="${esc(i.sent_to || i.party_email)}" required></label>
-      <div class="actions wide"><button class="btn" type="submit">Mark as sent</button></div></form>` : ""}`;
+      <div class="actions wide"><button class="btn" type="submit">Mark as sent</button></div></form>` : ""}
+    ${i.status !== "rejected" && i.doc_type !== "credit_note" ? `<form class="grid" id="paylink" style="margin-top:8px">
+      <label class="wide">Payment link (optional: make one for ${money(i.balance_cents, i.currency)} in Stripe, Razorpay or similar, and it prints on the invoice)
+        <input name="url" type="url" value="${esc(i.payment_url)}" placeholder="https://"></label>
+      <div class="actions wide"><button class="btn" type="submit">Save link</button></div></form>` : ""}`;
 }
 
 async function newDraft() {

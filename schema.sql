@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   doc_type       TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note')),
   original_id    INTEGER REFERENCES invoices(id),  -- the invoice a note corrects; NULL for a credit not tied to one
   order_id       INTEGER REFERENCES orders(id),    -- the quote an invoice came from, or the purchase order a bill is for
+  payment_url    TEXT,   -- a page where the customer can pay it (Stripe, Razorpay, ...), added by a person
   UNIQUE (kind, party_id, number)
 );
 
@@ -142,6 +143,7 @@ CREATE TABLE IF NOT EXISTS bank_accounts (
   verified_at       TEXT,
   verify_note       TEXT,   -- how it was confirmed, e.g. "called vendor on number from contract"
   created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  upi_id            TEXT,   -- our own accounts only: the UPI ID that pays into it (India), printed as a QR code
   CHECK (iban IS NOT NULL OR account_number IS NOT NULL)
 );
 
@@ -293,7 +295,7 @@ SELECT
   i.doc_type, i.original_id, o.number AS original_number, i.order_id,
   i.status, i.source_file, i.notes, i.created_at, i.party_id, i.side_check,
   i.pay_to_account_id, ba.status AS pay_to_status, i.tax_scenario,
-  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code, i.reverse_charge, i.e_invoice,
+  i.issue_state, i.sent_at, i.sent_to, p.email AS party_email, i.place_of_supply, i.tax_split, i.account_code, i.reverse_charge, i.e_invoice, i.payment_url,
   CASE WHEN i.doc_type = 'credit_note' THEN CASE WHEN i.original_id IS NOT NULL THEN 'applied'
                                                   WHEN i.balance < 0 THEN 'open credit' ELSE 'refunded' END
        WHEN i.balance <= 0 AND i.paid = 0 THEN 'credited'

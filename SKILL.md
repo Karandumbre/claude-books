@@ -262,6 +262,13 @@ When the user asks you to invoice a customer:
    **draft** for the user to send, or send it only after the user has approved that exact recipient and text.
    Then record it: `books.py sent ID --to customer@example.com`.
 
+**Paying from the invoice.** If the company has a UPI ID (India), offer once to add it to its bank account:
+`books.py bank add company account_number=... bank_code=<IFSC> upi_id=name@bank` (for an account already on file, give
+the same number and code; it becomes unverified until a person verifies it again in the dashboard). Issued INR invoices
+then print a UPI QR code for the balance due. UPI has a limit per payment that varies by bank: mention it for large
+amounts. For Stripe, Razorpay or similar, the user makes the link there and pastes it on the issued invoice in the
+dashboard. You cannot add payment links: there is no command for it, because a wrong link sends the money elsewhere.
+
 Issued invoices cannot be edited. To correct one, draft a **credit note** against it:
 `{"doc_type": "credit_note", "original_id": 12}` with the lines being credited (amounts positive), or no lines to
 credit the whole invoice. Customer, currency, place of supply, tax split and reverse charge are copied from the

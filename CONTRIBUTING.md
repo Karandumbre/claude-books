@@ -40,6 +40,7 @@ Then open http://127.0.0.1:8787.
 | `reference/` | Extra instructions Claude reads only when needed: `india.md` (GST, returns, IRN), `tax-returns.md`, `ledger.md`. Country-specific steps go here, not in `SKILL.md`. |
 | `schema.sql` | SQLite tables and views. New columns also go in `NEW_COLUMNS` in `books.py` so existing databases are updated. |
 | `scripts/books.py` | All logic and the command line Claude uses. |
+| `scripts/qr.py` | QR codes for invoices, with no dependency. |
 | `scripts/dashboard.py`, `dashboard.html` | The local review dashboard (no build step, no framework). |
 | `tests/test_books.py` | Unit tests for the core and the dashboard API. |
 | `tests/test_countries.py` | India, Netherlands and Norway scenarios against sample rules. |

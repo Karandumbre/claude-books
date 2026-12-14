@@ -14,7 +14,7 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py contacts
   books.py contact new field=value ... | contact ID [field=value ...]
   books.py bank list [company|CONTACT_ID]
-  books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=...]
+  books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=... upi_id=name@bank]
   books.py rules [COUNTRY] | rules COUNTRY rules.json   (show, or save Claude's rules for a country)
   books.py taxcheck ID checks.json                      (replace an invoice's tax checks)
   books.py draft invoice.json | draftlines ID lines.json (draft an invoice to send; a person issues it)
@@ -53,10 +53,13 @@ import re
 import sqlite3
 import sys
 import tempfile
+import urllib.parse
 import unicodedata
 import zipfile
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+
+import qr
 
 SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
@@ -103,7 +106,9 @@ NEW_COLUMNS = {
                  ("account_code", "TEXT"),
                  ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT"),
                  ("doc_type", "TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note'))"),
-                 ("original_id", "INTEGER REFERENCES invoices(id)"), ("order_id", "INTEGER REFERENCES orders(id)")],
+                 ("original_id", "INTEGER REFERENCES invoices(id)"), ("order_id", "INTEGER REFERENCES orders(id)"),
+                 ("payment_url", "TEXT")],
+    "bank_accounts": [("upi_id", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT"),
                 ("credit_note_prefix", "TEXT NOT NULL DEFAULT 'CN-{year}-'"), ("next_credit_note_no", "INTEGER NOT NULL DEFAULT 1"),
@@ -821,12 +826,29 @@ def list_bank_accounts(conn, party_id=None):
 
 
 def add_bank_account(conn, party_id, fields, actor):
-    """A person (or Claude, on the user's word) adds an account. It starts unverified either way."""
+    """A person (or Claude, on the user's word) adds an account. It starts unverified either way. Adding one of ours
+    again with another UPI ID sets that, and it needs verifying again."""
     actor = to_actor(actor)
+    upi = None
+    if isinstance(fields, dict):
+        upi = str(fields.get("upi_id") or "").strip() or None
+        fields = {k: v for k, v in fields.items() if k != "upi_id"}
     acct = clean_bank(fields)
     if party_id is not None:
         get_contact(conn, party_id)
+    if upi:
+        if party_id is not None:
+            raise ValueError("upi_id: only for your own accounts")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{2,256}@[A-Za-z][A-Za-z0-9]{1,63}", upi):
+            raise ValueError(f"upi_id: looks like name@bank: {upi!r}")
+        acct["upi_id"] = upi
     existing = find_account(conn, party_id, acct)
+    if existing and upi and upi != existing["upi_id"]:
+        with conn:
+            conn.execute("""UPDATE bank_accounts SET upi_id = ?, status = 'unverified', verified_by = NULL,
+                            verified_at = NULL, verify_note = NULL WHERE id = ?""", (upi, existing["id"]))
+            log(conn, actor, None, "UPI ID set", {"bank_account_id": existing["id"], "upi_id": [existing["upi_id"], upi]})
+        return get_bank_account(conn, existing["id"])
     if existing:
         raise ValueError(f"already on file as bank account {existing['id']} ({existing['status']})")
     with conn:
@@ -1208,6 +1230,31 @@ def mark_sent(conn, inv_id, to, actor):
     return get_invoice(conn, inv_id)
 
 
+def set_payment_link(conn, inv_id, url, actor):
+    """A page where the customer can pay an issued invoice (Stripe, Razorpay, ...). Only a person adds it: like bank
+    details, it decides where the money goes. Empty removes it."""
+    actor = to_actor(actor)
+    if actor.lower() == "claude":
+        raise ValueError("only a person can add a payment link")
+    row = get_row(conn, inv_id)
+    if row["issue_state"] != "issued" or row["doc_type"] == "credit_note":
+        raise ValueError("only an issued invoice can have a payment link")
+    url = str(url or "").strip() or None
+    if url and not re.fullmatch(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(/[^\s<>\"']*)?", url):
+        raise ValueError("payment link: copy the whole link, starting with https://")
+    if url != row["payment_url"]:
+        with conn:
+            conn.execute("UPDATE invoices SET payment_url = ? WHERE id = ?", (url, inv_id))
+            log(conn, actor, inv_id, "payment link set" if url else "payment link removed", {"from": row["payment_url"], "to": url})
+    return get_invoice(conn, inv_id)
+
+
+def upi_link(upi_id, name, cents, note):
+    """What UPI apps read from a QR code: who to pay, how much, and what for."""
+    q = lambda s: urllib.parse.quote(str(s), safe="@")
+    return f"upi://pay?pa={q(upi_id)}&pn={q(name[:50])}&am={Decimal(cents) / 100:.2f}&cu=INR&tn={q(note)}"
+
+
 DOC_CSS = """  body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1c1c1a; max-width: 760px; margin: 32px auto; padding: 0 24px; }
   h1 { font-size: 22px; margin: 0 0 4px; } .mut { color: #6a6964; }
   .top { display: flex; justify-content: space-between; gap: 24px; margin-bottom: 28px; }
@@ -1284,13 +1331,13 @@ def render_invoice(conn, inv_id):
     rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
     acct = d["pay_to"] if d["pay_to"] and d["pay_to"]["status"] == "verified" else our_bank_account(conn, i["currency"])
     ei = json.loads(i["e_invoice"]) if i["e_invoice"] else {}
-    qr = ei.get("qr_image") if str(ei.get("qr_image", "")).startswith("data:image/") else None
-    ei_html = (f"""<div class="einv">{f'<img src="{esc(qr)}" alt="Signed QR code" width="140" height="140">' if qr else ''}
+    irn_qr = ei.get("qr_image") if str(ei.get("qr_image", "")).startswith("data:image/") else None
+    ei_html = (f"""<div class="einv">{f'<img src="{esc(irn_qr)}" alt="Signed QR code" width="140" height="140">' if irn_qr else ''}
 <div>{f"<div>IRN: <code>{esc(ei['irn'])}</code></div>" if ei.get('irn') else ''}
 {f"<div>Ack no: {esc(ei['ack_no'])}{' · ' + esc(ei['ack_date']) if ei.get('ack_date') else ''}</div>" if ei.get('ack_no') else ''}
 {f"<div>E-way bill: {esc(ei['ewb_no'])}{' · ' + esc(ei['ewb_date']) if ei.get('ewb_date') else ''}"
  f"{' · valid until ' + esc(ei['ewb_valid_until']) if ei.get('ewb_valid_until') else ''}</div>" if ei.get('ewb_no') else ''}
-{'' if qr or not ei.get('irn') else '<div class="mut">QR code image not saved yet</div>'}</div></div>""" if ei else "")
+{'' if irn_qr or not ei.get('irn') else '<div class="mut">QR code image not saved yet</div>'}</div></div>""" if ei else "")
     title = DOC_TITLES[i["doc_type"]]
     title = rules.get("invoice_title") or title if i["doc_type"] == "invoice" else rules.get(f"{i['doc_type']}_title") or title
     if i["doc_type"] == "credit_note":
@@ -1301,6 +1348,13 @@ def render_invoice(conn, inv_id):
                 f"{'IBAN ' + esc(acct['iban']) if acct['iban'] else esc(acct['account_number']) + ' ' + esc(acct['bank_code'])}"
                 f"{'<br>BIC ' + esc(acct['bic']) if acct['bic'] else ''}{'<br>' + esc(acct['bank_name']) if acct['bank_name'] else ''}"
                 f"<br>Reference: {esc(i['number'])}</p>") if acct else ""
+    if i["issue_state"] == "issued" and i["status"] == "approved" and i["doc_type"] != "credit_note" and i["balance_cents"] > 0:
+        if acct and acct["upi_id"] and i["currency"] == "INR":
+            link = upi_link(acct["upi_id"], acct["account_holder"] or co.get("legal_name") or "", i["balance_cents"], i["number"])
+            pay_html += (f"""<div class="einv">{qr.svg(link, "UPI payment QR code")}<div><strong>Scan to pay with any UPI app</strong>"""
+                         f"<br>INR {i['balance_cents'] / 100:,.2f} to {esc(acct['upi_id'])}</div></div>")
+        if i["payment_url"]:
+            pay_html += f"""<p><strong>Pay online</strong><br><a href="{esc(i['payment_url'])}">{esc(i['payment_url'])}</a></p>"""
     ref = f"<div>For invoice {esc(d['original']['number'])} of {esc(d['original']['issue_date'])}</div>" if d["original"] else ""
     return doc_page(conn, i, d["lines"], get_contact(conn, i["party_id"])["contact"], title, "Bill to", banner, ei_html, ref,
                     f"<div>Due: {esc(i['due_date'])}</div>" if i["due_date"] else "", pay_html,

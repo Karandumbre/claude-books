@@ -94,6 +94,16 @@ tax split (India: CGST + SGST, or IGST), a code per line (HSN/SAC), the place of
 "Tax Invoice"; numbers can follow the financial year (`{fy}` gives `2026-27`). Claude can draft the email for you if it
 has an email connector, but never sends without your OK.
 
+## Getting paid from the invoice
+
+- **UPI (India):** add your UPI ID to your bank account in Settings and verify it. Every INR invoice you issue then
+  prints a QR code with the amount still due and the invoice number. Customers scan it with any UPI app. Banks limit how
+  much one UPI payment can be, so large invoices may need a bank transfer; those details are printed too.
+- **Stripe, Razorpay and others:** make a payment link there and paste it on the issued invoice. It prints on the
+  invoice as a link. Only a person can add one, because it decides where the money goes.
+
+Payments are not confirmed automatically: record them, or match the bank line, as usual.
+
 ## Recurring invoices and reminders
 
 For rent or a monthly retainer, ask Claude once ("invoice Blue Fern €500 rent on the 1st of every month"). On each
@@ -205,6 +215,7 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
   were confirmed. If a vendor's invoice asks for payment to a different account from the verified one, it is
   flagged **BANK DETAILS CHANGED**, the classic invoice-fraud pattern. IBANs and BICs are checked for format and
   check digits. Account numbers are never edited in place: the old one is retired and kept for the record.
+- A new UPI ID makes its account unverified until a person confirms it, and Claude cannot add payment links.
 - Money is stored as integer cents. Amounts in different currencies are never added together.
 - The dashboard listens on 127.0.0.1 only, rejects requests for other host names, and only accepts
   JSON posts, so other websites open in your browser cannot change your books. It has no login:

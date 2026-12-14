@@ -1,5 +1,6 @@
 import contextlib
 import datetime
+import hashlib
 import io
 import json
 import sqlite3
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import books  # noqa: E402
 import dashboard  # noqa: E402
+import qr  # noqa: E402
 
 def cli(argv):
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -1028,6 +1030,76 @@ class CreditNoteTest(unittest.TestCase):
         cash = {(m["kind"]): m["paid_cents"] for m in books.summary(self.conn)["monthly_cash"]}
         self.assertEqual(cash["payable"], -11800)
         self.assertEqual(sum(r["amount_cents"] for r in books.ledger_entries(self.conn)), 0)
+
+
+QR_CODES = (("upi://pay?pa=asha@okicici&am=1180.00&cu=INR", 33, "1c48636192542dfa"),
+            ("x" * 130, 49, "501dad71471be203"),
+            ("\u0906\u0936\u093e " * 30, 69, "7e01968a710d4d46"))
+
+
+class PayFromInvoiceTest(unittest.TestCase):
+    setUp, tearDown, customer, draft = BooksTest.setUp, BooksTest.tearDown, BooksTest.customer, BooksTest.draft
+
+    def test_qr_codes_are_unchanged(self):
+        # Made once and read back with two independent QR readers, at every size. If you change qr.py, scan again.
+        for text, size, digest in QR_CODES:
+            rows = qr.matrix(text)
+            self.assertEqual((len(rows), hashlib.sha256(bytes(v for r in rows for v in r)).hexdigest()[:16]), (size, digest))
+        with self.assertRaisesRegex(ValueError, "too long"):
+            qr.matrix("x" * 667)
+
+    def account(self, **extra):
+        return books.add_bank_account(self.conn, None, {"account_number": "123456789", "bank_code": "HDFC0000001", **extra}, "claude")
+
+    def test_upi_qr_has_the_open_amount_and_number(self):
+        acct = self.account(upi_id="tulip@okhdfc", currency="INR", account_holder="Tulip & Co")
+        link = "upi://pay?pa=tulip@okhdfc&pn=Tulip%20%26%20Co&am={}&cu=INR&tn=" + f"INV-{datetime.date.today().year}-0001"
+        page = lambda: books.render_invoice(self.conn, inv["id"])
+        inv = self.draft(currency="INR")
+        self.assertNotIn("UPI", page())  # a draft cannot be paid
+        inv = books.issue_invoice(self.conn, inv["id"], "Priya")["invoice"]
+        self.assertNotIn("UPI", page())  # not verified by a person yet
+        books.set_bank_status(self.conn, acct["id"], "verified", "Priya", "bank app")
+        self.assertIn(qr.svg(link.format("1149.50"), "UPI payment QR code"), page())
+        self.assertIn("INR 1,149.50 to tulip@okhdfc", page())
+        books.add_payment(self.conn, inv["id"], "149.50", actor="Priya")
+        self.assertIn(qr.svg(link.format("1000.00"), "UPI payment QR code"), page())
+        books.add_payment(self.conn, inv["id"], "1000", actor="Priya")
+        self.assertNotIn("UPI", page())  # paid
+
+    def test_upi_only_on_rupee_invoices(self):
+        books.set_bank_status(self.conn, self.account(upi_id="tulip@okhdfc")["id"], "verified", "Priya", "bank app")
+        inv = books.issue_invoice(self.conn, self.draft()["id"], "Priya")["invoice"]
+        self.assertNotIn("UPI", books.render_invoice(self.conn, inv["id"]))  # EUR
+
+    def test_a_new_upi_id_needs_a_person_again(self):
+        acct = self.account()
+        books.set_bank_status(self.conn, acct["id"], "verified", "Priya", "bank app")
+        acct2 = self.account(upi_id="thief@bank")
+        self.assertEqual((acct2["id"], acct2["upi_id"], acct2["status"], acct2["verified_by"]), (acct["id"], "thief@bank", "unverified", None))
+        with self.assertRaisesRegex(ValueError, "already on file"):
+            self.account(upi_id="thief@bank")
+        with self.assertRaisesRegex(ValueError, "name@bank"):
+            self.account(upi_id="tulip")
+        with self.assertRaisesRegex(ValueError, "only for your own"):
+            books.add_bank_account(self.conn, self.customer()["id"], {"account_number": "1", "upi_id": "a1@bank"}, "Priya")
+
+    def test_payment_link_is_added_by_a_person(self):
+        inv = self.draft()
+        url = "https://buy.stripe.com/test?a=1&b=2"
+        with self.assertRaisesRegex(ValueError, "issued"):
+            books.set_payment_link(self.conn, inv["id"], url, "Priya")
+        books.issue_invoice(self.conn, inv["id"], "Priya")
+        with self.assertRaisesRegex(ValueError, "only a person"):
+            books.set_payment_link(self.conn, inv["id"], url, "claude")
+        for bad in ("http://pay.example/x", "javascript:alert(1)", 'https://pay.example/"onclick=x', "https://pay.example/ x"):
+            with self.assertRaisesRegex(ValueError, "https"):
+                books.set_payment_link(self.conn, inv["id"], bad, "Priya")
+        d = books.set_payment_link(self.conn, inv["id"], url, "Priya")
+        self.assertEqual((d["invoice"]["payment_url"], d["history"][0]["action"]), (url, "payment link set"))
+        self.assertIn('<a href="https://buy.stripe.com/test?a=1&amp;b=2">', books.render_invoice(self.conn, inv["id"]))
+        books.set_payment_link(self.conn, inv["id"], "", "Priya")
+        self.assertNotIn("Pay online", books.render_invoice(self.conn, inv["id"]))
 
 
 class RecurringTest(unittest.TestCase):
