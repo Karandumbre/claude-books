@@ -241,6 +241,13 @@ def to_date(value, field):
         raise ValueError(f"{field}: not a YYYY-MM-DD date: {value!r}")
 
 
+def to_text(value, field):
+    """Plain text, or None. A dict or list would be stored as its Python form, like "{'name': 'Acme'}"."""
+    if isinstance(value, (dict, list)):
+        raise ValueError(f"{field}: must be plain text: {value!r}")
+    return str(value or "").strip() or None
+
+
 def to_currency(value):
     cur = str(value or "USD").strip().upper()
     if len(cur) != 3 or not cur.isalpha():
@@ -342,7 +349,7 @@ def detect_side(conn, data):
 def upsert_party(conn, party, kind):
     """Find a contact by tax ID, then by name; create it if new. Fills only empty fields
     of an existing contact, so a person's corrections are never overwritten."""
-    name = str(party.get("name") or "").strip()
+    name, address = to_text(party.get("name"), "name"), to_text(party.get("address"), "address")
     tax_id = norm_tax_id(party.get("tax_id"))
     role = "vendor" if kind == "payable" else "customer"
     row = None
@@ -356,9 +363,9 @@ def upsert_party(conn, party, kind):
         country = clean_field("country", party.get("country"))
         return conn.execute(
             "INSERT INTO parties(name, tax_id, address, country, role, peppol_id) VALUES (?,?,?,?,?,?)",
-            (name, tax_id, str(party.get("address") or "").strip() or None, country, role,
+            (name, tax_id, address, country, role,
              clean_field("peppol_id", party.get("peppol_id")))).lastrowid
-    fill = {"tax_id": tax_id, "address": str(party.get("address") or "").strip() or None,
+    fill = {"tax_id": tax_id, "address": address,
             "country": clean_field("country", party.get("country")),
             "peppol_id": clean_field("peppol_id", party.get("peppol_id"))}
     sets = {k: v for k, v in fill.items() if v and not row[k]}
@@ -591,7 +598,7 @@ def update_invoice(conn, inv_id, fields, actor):
                 raise ValueError("kind: must be 'payable' or 'receivable'")
             new, old, col = value, before["kind"], "kind"
         elif key == "party":
-            new, old, col = str(value or "").strip(), before["party"], "party_id"
+            new, old, col = to_text(value, "party"), before["party"], "party_id"
         elif key in ("subtotal", "tax", "total"):
             new, old, col = to_cents(value, key, currency), cols.get(f"{key}_cents", before[f"{key}_cents"]), f"{key}_cents"
             if new is None and key != "tax":
@@ -793,7 +800,7 @@ def clean_field(key, value):
         return v
     if key == "other_names":
         return "\n".join(n.strip() for n in re.split(r"[\n;]", str(value or "")) if n.strip()) or None
-    v = str(value or "").strip() or None
+    v = to_text(value, key)
     if key in ("name", "legal_name") and not v:
         raise ValueError(f"{key}: required")
     return v

@@ -693,6 +693,26 @@ class ExchangeTest(unittest.TestCase):
         self.assertEqual(books.get_row(self.conn, inv)["balance_cents"], 50000)
 
 
+class PlainTextTest(unittest.TestCase):
+    setUp, tearDown = BooksTest.setUp, BooksTest.tearDown
+
+    def test_names_and_addresses_must_be_text(self):
+        who, conn = {"name": "Acme"}, self.conn
+        bill = {"kind": "payable", "number": "1", "issue_date": "2026-11-01", "total": "10"}
+        line = {"lines": [{"description": "x", "unit_price": "1"}]}
+        ok = books.ingest(conn, {**bill, "party": "Acme"})
+        for fn in (lambda: books.ingest(conn, {**bill, "number": "2", "party": who}),
+                   lambda: books.ingest(conn, {**bill, "number": "2", "seller": {"name": ["Acme"]}}),
+                   lambda: books.ingest(conn, {**bill, "number": "2", "seller": {"name": "New", "address": {"city": "Delft"}}}),
+                   lambda: books.update_invoice(conn, ok["id"], {"party": who}, "Asha"),
+                   lambda: books.create_draft(conn, {"customer": {"name": who}, **line}),
+                   lambda: books.create_order(conn, {"type": "quote", "customer": {"name": who}, **line}),
+                   lambda: books.save_contact(conn, None, {"name": who, "role": "vendor"}, "Asha")):
+            with self.assertRaisesRegex(ValueError, "must be plain text"):
+                fn()
+        self.assertEqual([r[0] for r in conn.execute("SELECT name FROM parties")], ["Acme"])
+
+
 class ThreeDecimalsTest(unittest.TestCase):
     """KWD and the other currencies with thousandths."""
     tearDown = BooksTest.tearDown
