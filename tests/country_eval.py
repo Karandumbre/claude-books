@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import books  # noqa: E402
 
-FIX = json.loads((ROOT / "tests" / "country_cases.json").read_text())
+FIX = json.loads((ROOT / "tests" / "country_cases.json").read_text(encoding="utf-8"))
 
 PROMPT = """Use the claude-books skill in {skill}. The books database is {db} (pass --db {db} to every command).
 The company profile is already set up, with its tax situation, but no tax rules are saved yet.
@@ -38,8 +38,8 @@ def prepare(out):
             db.unlink()  # start clean each time
         with closing(books.connect(db)) as conn:
             books.set_company(conn, FIX["companies"][case["company"]], "eval")
-        (d / "invoice.txt").write_text(case["document"] + "\n")
-        (d / "prompt.txt").write_text(PROMPT.format(skill=ROOT, db=db, invoice=d / "invoice.txt"))
+        (d / "invoice.txt").write_text(case["document"] + "\n", encoding="utf-8")
+        (d / "prompt.txt").write_text(PROMPT.format(skill=ROOT, db=db, invoice=d / "invoice.txt"), encoding="utf-8")
         print(d)
 
 

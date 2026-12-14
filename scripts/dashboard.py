@@ -10,6 +10,7 @@ import json
 import mimetypes
 import re
 import sqlite3
+import sys
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -219,6 +220,7 @@ def main():
     a = ap.parse_args()
     db = books.db_path(a.db)
     server = make_server(db, a.port)
+    sys.stdout.reconfigure(errors="backslashreplace")  # Windows: a folder name the console cannot print
     print(f"claude-books dashboard: http://127.0.0.1:{server.server_port}  (database: {db.resolve()})")
     try:
         server.serve_forever()

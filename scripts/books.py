@@ -8,6 +8,7 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py update ID field=value ...  (sends the invoice back to review)
   books.py pay ID --amount 120.50 [--date YYYY-MM-DD] [--method] [--reference]
   books.py summary
+  books.py backup FOLDER              (the database and invoice files as one zip)
   books.py query "SELECT ... FROM invoice_view"   (read-only)
   books.py company [field=value ...]   (show, or set the business these books belong to)
   books.py contacts
@@ -46,6 +47,9 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
+import unicodedata
+import zipfile
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
@@ -62,6 +66,7 @@ ORDER_KINDS = {"quote": {"role": "customer", "side": "receivable", "prefix": "Q-
                "purchase_order": {"role": "vendor", "side": "payable", "prefix": "PO-{year}-", "title": "Purchase order"}}
 ORDER_STATUSES = ("open", "sent", "accepted", "declined", "closed")
 PO_RULE = "purchase order"  # the check a bill gets from matching its purchase order; tax checks leave it alone
+DUP_RULE = "possible duplicate"  # the check an invoice gets when it looks like one already in the books
 FILING_MATCHED = "supplier filing matched"  # log entry naming the filing; write_checks reads it back
 DOC_TITLES = {"invoice": "Invoice", "credit_note": "Credit note", "debit_note": "Debit note"}
 COMPANY_FIELDS = ("legal_name", "other_names", "tax_id", "registration_no", "address",
@@ -124,7 +129,7 @@ def connect(db, readonly=False):
         # Each under a write lock: dashboard requests connect in parallel, and two rebuilding
         # the views at once fail with "view already exists".
         migrate(conn)
-        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA.read_text() + "\nCOMMIT;")
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA.read_text(encoding="utf-8") + "\nCOMMIT;")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -205,8 +210,15 @@ def log(conn, actor, invoice_id, action, detail=None):
 
 
 def norm_name(name):
-    """'Acme B.V.' and 'ACME BV' compare equal."""
-    return re.sub(r"[^0-9a-z]", "", str(name or "").lower())
+    """'Acme B.V.' and 'ACME BV' compare equal. Keeps the letters, vowel signs and digits of every script."""
+    text = unicodedata.normalize("NFKC", str(name or "")).lower()
+    return "".join(c for c in text if unicodedata.category(c)[0] in "LMN")
+
+
+def similar_names(a, b):
+    """'Acme' and 'Acme B.V.': one name contains the other."""
+    a, b = norm_name(a), norm_name(b)
+    return min(len(a), len(b)) >= 4 and (a in b or b in a) or a != "" and a == b
 
 
 def norm_tax_id(tax_id):
@@ -443,6 +455,7 @@ def ingest(conn, data, actor="claude"):
             log(conn, actor, inv_id, "payment added", {"payment_id": pay_id, "amount_cents": total,
                                                        "paid_on": paid["date"], "method": paid["method"]})
         write_checks(conn, inv_id, tax_checks, scenario)
+        dup_check(conn, inv_id)
         if po_number:
             link_po(conn, inv_id, po_number)
         if bank:  # the seller's account: the vendor's on a bill, ours on an invoice we sent
@@ -526,8 +539,28 @@ def update_invoice(conn, inv_id, fields, actor):
             raise ValueError("another invoice already has this kind, party and number")
         if before["kind"] == "payable" and conn.execute("SELECT order_id FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0]:
             po_check(conn, inv_id)
+        if not before["issue_state"]:
+            dup_check(conn, inv_id)
         log(conn, actor, inv_id, "edited", diff)
     return get_row(conn, inv_id)
+
+
+def dup_check(conn, inv_id):
+    """Warn when the same document seems to be in the books already under another spelling of the number or the
+    contact (an exact repeat is refused). Call inside a transaction."""
+    conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule = ?", (inv_id, DUP_RULE))
+    inv = get_row(conn, inv_id)
+    key = invoice_key(inv["number"])
+    for o in conn.execute("""SELECT id, number, party, issue_date FROM invoice_view WHERE id <> ? AND status <> 'rejected'
+                             AND kind = ? AND doc_type = ? AND currency = ? AND total_cents = ? ORDER BY id""",
+                          (inv_id, inv["kind"], inv["doc_type"], inv["currency"], inv["total_cents"])):
+        # Same number and total, plus the same date or contact. A receipt's number is made from its date and total,
+        # so for receipts only the contact tells.
+        if key and invoice_key(o["number"]) == key and (similar_names(o["party"], inv["party"]) or (
+                o["issue_date"] == inv["issue_date"] and not inv["number"].startswith("RECEIPT "))):
+            conn.execute("INSERT INTO invoice_checks(invoice_id, rule, result, detail) VALUES (?,?,'warn',?)",
+                         (inv_id, DUP_RULE, f"looks like {o['number']} from {o['party']} of {o['issue_date']} (id {o['id']})"))
+            return
 
 
 def set_status(conn, inv_id, status, actor):
@@ -891,10 +924,11 @@ def clean_checks(checks):
 
 
 def write_checks(conn, inv_id, rows, scenario):
-    # Purchase order and supplier filing checks (named after the filing, see match_filings) are not tax checks: keep them.
-    conn.execute("""DELETE FROM invoice_checks WHERE invoice_id = ? AND rule <> ? AND rule NOT IN (
+    # Purchase order, duplicate and supplier filing checks (named after the filing, see match_filings) are not tax
+    # checks: keep them.
+    conn.execute("""DELETE FROM invoice_checks WHERE invoice_id = ? AND rule NOT IN (?, ?) AND rule NOT IN (
                       SELECT json_extract(detail, '$.source') FROM audit_log WHERE action = ?)""",
-                 (inv_id, PO_RULE, FILING_MATCHED))
+                 (inv_id, PO_RULE, DUP_RULE, FILING_MATCHED))
     conn.executemany("INSERT INTO invoice_checks(invoice_id, rule, result, detail, country) VALUES (?,?,?,?,?)",
                      [(inv_id, *r) for r in rows])
     if scenario is not None:
@@ -1651,7 +1685,6 @@ def suggest_matches(conn, txn_id, limit=5):
         return []
     money_in = t["amount_cents"] > 0
     text = norm_name(f"{t['description'] or ''} {t['reference'] or ''}")
-    who = norm_name(t["counterparty"])
     out = []
     kind = "receivable" if money_in else "payable"
     for inv in conn.execute(  # money in: customer invoices and refunds of vendor credit notes; out: the reverse
@@ -1659,12 +1692,12 @@ def suggest_matches(conn, txn_id, limit=5):
                AND ((kind = ? AND balance_cents > 0) OR (kind <> ? AND doc_type = 'credit_note' AND balance_cents < 0))""",
             (t["currency"], kind, kind)):
         score, why, warn = 0, [], []
-        number, party = norm_name(inv["number"]), norm_name(inv["party"])
+        number = norm_name(inv["number"])
         if len(number) >= 3 and number in text:
             score += 50; why.append("invoice number is in the payment text")
         if inv["open_cents"] == t["unmatched_cents"]:
             score += 30; why.append("amount equals the open balance")
-        if who and party and min(len(who), len(party)) >= 4 and (who in party or party in who):
+        if similar_names(t["counterparty"], inv["party"]):
             score += 20; why.append("name matches")
         if t["counterparty_iban"]:
             ibans = dict(conn.execute("SELECT iban, status FROM bank_accounts WHERE party_id = ? AND iban IS NOT NULL",
@@ -2482,10 +2515,41 @@ def recent_activity(conn, limit=200):
            ORDER BY a.id DESC LIMIT ?""", (limit,))]
 
 
+# ---------- backup ----------
+
+def backup(conn, db, folder):
+    """Save the database and the original invoice files as one dated zip in folder. Returns its path."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise ValueError(f"no folder {folder}")
+    db, files = Path(db), files_dir(db)
+    target = folder / f"books-{datetime.datetime.now():%Y%m%d-%H%M%S}.zip"
+    part = target.with_suffix(".part")  # renamed when complete, so a half-written file never looks like a backup
+    try:
+        with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(part, "x", zipfile.ZIP_DEFLATED) as z:
+            copy = sqlite3.connect(Path(tmp) / "copy.db")
+            try:
+                conn.backup(copy)  # a consistent copy, even while the dashboard is in use
+                if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("the database is damaged; keep your older backups")
+            finally:
+                copy.close()
+            z.write(Path(tmp) / "copy.db", db.name)
+            for f in sorted(files.rglob("*")):
+                if f.is_file():
+                    z.write(f, Path("invoices") / f.relative_to(files))
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
+    return target
+
+
 # ---------- CLI ----------
 
 def read_input(file):
-    return sys.stdin.read() if file == "-" else Path(file).read_text()
+    # UTF-8 whatever the system's default is (often not on Windows); -sig drops the mark Windows tools put in front.
+    data = sys.stdin.buffer.read() if file == "-" else Path(file).read_bytes()
+    return data.decode("utf-8-sig")
 
 
 def parse_changes(items):
@@ -2506,6 +2570,7 @@ def main(argv=None):
     p = sub.add_parser("pay"); p.add_argument("id", type=int); p.add_argument("--amount", required=True)
     p.add_argument("--date"); p.add_argument("--method"); p.add_argument("--reference")
     sub.add_parser("summary")
+    p = sub.add_parser("backup"); p.add_argument("folder", help="where to put the zip: another disk or a synced folder")
     p = sub.add_parser("query"); p.add_argument("sql")
     p = sub.add_parser("company"); p.add_argument("changes", nargs="*", help="field=value")
     sub.add_parser("contacts")
@@ -2569,6 +2634,8 @@ def main(argv=None):
             conn = connect(db, readonly=True)
             out = [dict(r) for r in conn.execute(a.sql)]
         else:
+            if a.cmd == "backup" and not db.exists():
+                raise ValueError(f"no database at {db}")
             conn = connect(db)
             if a.cmd == "init":
                 out = {"database": str(db.resolve()), "invoice_files": str(files_dir(db)),
@@ -2592,6 +2659,8 @@ def main(argv=None):
                 out = set_status(conn, a.id, "needs_review", a.actor)  # any CLI edit needs a fresh human check
             elif a.cmd == "pay":
                 out = add_payment(conn, a.id, a.amount, a.date, a.method, a.reference, a.actor)
+            elif a.cmd == "backup":
+                out = {"backup": str(backup(conn, db, a.folder))}
             elif a.cmd == "summary":
                 out = summary(conn)
             elif a.cmd == "company":
@@ -2629,20 +2698,20 @@ def main(argv=None):
             elif a.cmd == "orderrender":
                 number = get_order(conn, a.id)["order"]["number"]
                 path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
-                path.write_text(render_order(conn, a.id))
+                path.write_text(render_order(conn, a.id), encoding="utf-8")
                 out = {"file": str(path)}
             elif a.cmd == "quoteinvoice":
                 out = invoice_from_quote(conn, a.id, a.actor)
             elif a.cmd == "render":
                 number = get_row(conn, a.id)["number"]
                 path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", number) + ".html")
-                path.write_text(render_invoice(conn, a.id))
+                path.write_text(render_invoice(conn, a.id), encoding="utf-8")
                 out = {"file": str(path)}
             elif a.cmd == "peppol":
                 xml, notes = peppol_invoice(conn, a.id, a.buyer_reference, to_date(a.delivery_date, "--delivery-date"),
                                             a.zero_category)
                 path = files_dir(db) / (re.sub(r"[^A-Za-z0-9._-]", "_", get_row(conn, a.id)["number"]) + ".xml")
-                path.write_text(xml)
+                path.write_text(xml, encoding="utf-8")
                 out = {"file": str(path), "notes": notes}
             elif a.cmd == "ublimport":
                 src = Path(a.file)

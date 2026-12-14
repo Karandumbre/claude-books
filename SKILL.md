@@ -378,6 +378,9 @@ Read `reference/ledger.md` before drafting journal entries, adding accounts or r
   if they are badly wrong, tell the user.
 - Record a payment: `books.py pay 12 --amount 500.00 --date 2026-12-09 --method "bank transfer" --reference "TX-991"`
 - Overview: `books.py summary` (counts by status, aging, cash and invoicing by month).
+- Back up: `books.py backup FOLDER` saves the database and the original files as one dated zip. Ask the user for a
+  folder on another disk or a synced one: a copy on the same disk does not survive a lost laptop. The zip holds
+  bank details, so tell them to keep it private. Offer it after setup and before anything risky.
 - Any question: `books.py query "<SELECT ...>"`. The connection is read-only.
 - Contacts (customers and vendors): `books.py contacts` lists them, `books.py contact 7` shows one with its
   invoices, `books.py contact new name="Fjord Data AS" role=vendor tax_id="NO923609016MVA" country=NO payment_terms_days=30`

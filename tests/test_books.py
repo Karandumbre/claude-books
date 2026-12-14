@@ -3,12 +3,14 @@ import datetime
 import io
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,13 +23,19 @@ def cli(argv):
         return books.main(argv)
 
 
-EXAMPLE = json.loads((ROOT / "examples" / "sample-invoice.json").read_text())
+EXAMPLE = json.loads((ROOT / "examples" / "sample-invoice.json").read_text(encoding="utf-8"))
 SAMPLE = {**EXAMPLE, "seller": {k: v for k, v in EXAMPLE["seller"].items() if k != "bank"}}  # bank tested separately
 NL_RULES = {"tax_name": "VAT (btw)", "rates": [{"rate": 21}, {"rate": 9}, {"rate": 0}],
             "invoice_must_show": ["number", "date"], "sources": ["https://www.belastingdienst.nl/"]}
 IBAN_A, IBAN_B = "GB82 WEST 1234 5698 7654 32", "DE89 3704 0044 0532 0130 00"
 COMPANY = {"legal_name": "Tulip Trading B.V.", "other_names": "Tulip Trading;Tulip BV",
            "tax_id": "NL852143567B01", "country": "NL", "base_currency": "EUR"}
+
+
+def pin_day_added(conn, day="2026-12-01"):
+    """The sample documents have fixed dates; without this they would be flagged as old from late 2027."""
+    conn.execute(f"""CREATE TRIGGER pin_day AFTER INSERT ON invoices BEGIN
+                     UPDATE invoices SET created_at = '{day} 12:00:00' WHERE id = NEW.id; END""")
 
 
 class BooksTest(unittest.TestCase):
@@ -37,6 +45,7 @@ class BooksTest(unittest.TestCase):
         self.conn = books.connect(self.db)
         books.set_company(self.conn, COMPANY, "Karan")
         books.set_rules(self.conn, "NL", NL_RULES, "claude")
+        pin_day_added(self.conn)
 
     def tearDown(self):
         self.conn.close()
@@ -93,6 +102,68 @@ class BooksTest(unittest.TestCase):
         books.ingest(self.conn, SAMPLE)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             books.ingest(self.conn, {**SAMPLE, "seller": {"name": "ACME SUPPLIES LTD"}})
+
+    def test_same_bill_spelled_differently_is_flagged(self):
+        acme = lambda name, **kw: books.ingest(self.conn, {**SAMPLE, "seller": {"name": name}, **kw})
+        first = books.ingest(self.conn, SAMPLE)
+        self.assertEqual(first["flags"], "")
+        flag = f"WARN possible duplicate: looks like {first['number']} from {first['party']} of 2026-11-28 (id {first['id']})"
+        self.assertIn(flag, acme("Acme Supplies")["flags"])  # part of the name
+        self.assertIn(flag, acme("Akme Suplies", number=SAMPLE["number"].lower().replace("-", " "))["flags"])  # same date
+        other = acme("Zeta GmbH", issue_date="2026-11-02")  # two vendors can use one number
+        self.assertNotIn("duplicate", other["flags"])
+        self.assertNotIn("duplicate", acme("Zeta Holding", number="other")["flags"])
+        books.update_invoice(self.conn, other["id"], {"issue_date": "2026-11-28"}, "Priya")  # corrected into a match
+        books.set_checks(self.conn, other["id"], {"checks": []}, "claude")  # a tax check keeps the warning
+        self.assertIn(flag, books.get_row(self.conn, other["id"])["flags"])
+        books.update_invoice(self.conn, other["id"], {"total": "7"}, "Priya")
+        self.assertNotIn("duplicate", books.get_row(self.conn, other["id"])["flags"])
+
+    def test_two_slips_of_the_same_price_are_not_duplicates(self):
+        slip = {"receipt": True, "issue_date": "2026-11-28", "total": "5"}
+        books.ingest(self.conn, {**slip, "seller": {"name": "City Taxi"}})
+        self.assertEqual(books.ingest(self.conn, {**slip, "seller": {"name": "Corner Cafe"}})["flags"], "")
+        self.assertIn("possible duplicate", books.ingest(self.conn, {**slip, "seller": {"name": "City Taxi Ltd"}})["flags"])
+
+    def test_misread_year_is_flagged_until_approved(self):
+        for n, (day, flag) in enumerate((("2062-11-05", "in the future"), ("2025-11-05", "more than a year ago"),
+                                         ("2026-12-20", ""), ("2025-12-20", ""))):
+            row = books.ingest(self.conn, {**SAMPLE, "number": f"d{n}", "issue_date": day, "due_date": None})
+            self.assertIn(flag, row["flags"]) if flag else self.assertEqual(row["flags"], "")
+            books.set_status(self.conn, row["id"], "approved", "Priya")  # a person has looked at it
+            self.assertEqual(books.get_row(self.conn, row["id"])["flags"], "")
+
+    def test_text_is_utf8_whatever_the_system_default_is(self):
+        # Windows often has a default that cannot hold Hindi or the rupee sign. Python can turn every use of the
+        # default into an error, so this catches it on any system.
+        run = lambda *args, **kw: subprocess.run(
+            [sys.executable, "-X", "warn_default_encoding", "-W", "error::EncodingWarning",
+             str(ROOT / "scripts" / "books.py"), "--db", str(self.db), *args], capture_output=True, check=True, **kw).stdout
+        draft = {"customer": {"name": "\u0906\u0936\u093e Stores"}, "notes": "\u20b9", "lines": [{"description": "x", "unit_price": 1}]}
+        raw = json.dumps(draft, ensure_ascii=False).encode("utf-8-sig")  # with the mark Notepad and PowerShell add
+        f = Path(self.tmp.name) / "d.json"
+        f.write_bytes(raw)
+        for row in (json.loads(run("draft", str(f))), json.loads(run("draft", "-", input=raw))):
+            self.assertEqual(row["party"], "\u0906\u0936\u093e Stores")
+        page = Path(json.loads(run("render", str(row["id"])))["file"]).read_bytes().decode("utf-8")
+        self.assertIn("\u0906\u0936\u093e Stores", page)
+
+    def test_backup_holds_the_books_and_the_files(self):
+        books.ingest(self.conn, SAMPLE)
+        (books.files_dir(self.db) / "bill.pdf").write_bytes(b"original")
+        out = Path(self.tmp.name) / "usb"
+        self.assertEqual(cli(["--db", str(self.db), "backup", str(out)]), 1)  # no such folder: say so, do not create it
+        out.mkdir()
+        self.assertEqual(cli(["--db", str(self.db), "backup", str(out)]), 0)
+        [saved] = out.iterdir()
+        with zipfile.ZipFile(saved) as z:
+            z.extractall(out / "restored")
+        with contextlib.closing(books.connect(out / "restored" / "books.db")) as conn:
+            self.assertEqual(books.list_invoices(conn), books.list_invoices(self.conn))
+        self.assertEqual((out / "restored" / "invoices" / "bill.pdf").read_bytes(), b"original")
+        missing = Path(self.tmp.name) / "typo.db"
+        self.assertEqual(cli(["--db", str(missing), "backup", str(out)]), 1)
+        self.assertFalse(missing.exists())  # an empty database must not look like a backup
 
     def test_payments_aging_and_audit(self):
         inv = books.ingest(self.conn, {**SAMPLE, "due_date": "2000-01-01", "issue_date": "1999-12-01"})

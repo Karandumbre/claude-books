@@ -19,8 +19,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import books  # noqa: E402
 import country_eval  # noqa: E402
+from test_books import pin_day_added  # noqa: E402
 
-FIX = json.loads((ROOT / "tests" / "country_cases.json").read_text())
+FIX = json.loads((ROOT / "tests" / "country_cases.json").read_text(encoding="utf-8"))
 
 
 class CountryTest(unittest.TestCase):
@@ -31,6 +32,7 @@ class CountryTest(unittest.TestCase):
         self.conn = books.connect(Path(self.tmp.name) / "books.db")
         self.company = books.set_company(self.conn, FIX["companies"][self.country], "Karan")
         books.set_rules(self.conn, self.country, FIX["rules"][self.country], "claude")
+        pin_day_added(self.conn)
 
     def tearDown(self):
         self.conn.close()
@@ -178,6 +180,15 @@ class IndiaTest(CountryTest):
     country = "IN"
     KARNATAKA = {"name": "Bharat Steel Industries Pvt Ltd", "tax_id": "29AACCB5678L1Z2", "country": "IN"}
     PATIL = {"name": "Patil Hardware Pvt Ltd", "tax_id": "27AABCP4321K1ZH", "country": "IN"}
+
+    def test_names_in_hindi_are_told_apart(self):
+        asha, ram = "\u0906\u0936\u093e Stores", "\u0930\u093e\u092e Stores"
+        books.set_company(self.conn, {"legal_name": asha}, "Karan")
+        doc = {"number": "7", "issue_date": "2026-11-20", "total": "5"}
+        row = books.ingest(self.conn, {**doc, "seller": {"name": ram}, "buyer": {"name": asha.upper()}})
+        self.assertEqual((row["kind"], row["party"]), ("payable", ram))
+        with self.assertRaisesRegex(ValueError, "cannot tell"):  # only the word Stores is the same
+            books.ingest(self.conn, {**doc, "seller": {"name": ram}, "buyer": {"name": "Someone"}})
 
     def test_rules_saved_in_rupees(self):
         self.assertEqual(self.rates(), [0, 5, 18, 40])

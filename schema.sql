@@ -295,6 +295,11 @@ SELECT
     CASE WHEN li.n > 0 AND li.sum_amount <> i.subtotal_cents THEN 'line items do not add up to subtotal; ' ELSE '' END ||
     CASE WHEN li.bad > 0 THEN 'a line amount is not quantity x unit price; ' ELSE '' END ||
     CASE WHEN i.due_date < i.issue_date THEN 'due date is before issue date; ' ELSE '' END ||
+    -- A year misread from the document. Compared with the day it was added, so it does not appear later by itself.
+    CASE WHEN i.issue_state IS NOT NULL OR i.status <> 'needs_review' THEN ''
+         WHEN i.issue_date > date(i.created_at, '+31 days') THEN 'issue date is in the future, check the year; '
+         WHEN i.issue_date < date(i.created_at, '-1 year') THEN 'issue date is more than a year ago, check the year; '
+         ELSE '' END ||
     CASE WHEN i.doc_type <> 'credit_note' AND i.balance < 0 THEN 'payments and credit notes are more than the total: a refund is owed; '
          WHEN i.doc_type = 'credit_note' AND i.balance > 0 THEN 'refunded more than the credit note; ' ELSE '' END ||
     CASE WHEN i.doc_type <> 'invoice' AND i.original_id IS NULL AND i.status = 'needs_review'

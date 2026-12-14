@@ -16,11 +16,13 @@ No server to host, no account, no dependencies: Python 3.10+ and one `.db` file.
 ## Install
 
 ```bash
-git clone <this repo> ~/.claude/skills/claude-books
+git clone https://github.com/Karandumbre/claude-books.git ~/.claude/skills/claude-books
 ```
 
 Claude Code and the Claude desktop app pick it up automatically. It needs a local file system, so it
 does not work in the claude.ai web chat, where files do not persist between conversations.
+
+On Windows, type `py` where the commands below say `python3`.
 
 ## Use
 
@@ -56,6 +58,19 @@ Open http://127.0.0.1:8787 and enter your name (it goes in the change log). The 
 
 To share the books within a team, put the `books/` folder somewhere everyone's Claude can reach
 (a shared drive). SQLite handles a few people well; it is not meant for many people writing at once.
+
+## Backups
+
+Everything is in one folder, and nothing copies it for you. Back it up often to another disk or a synced folder
+(or ask Claude to):
+
+```bash
+python3 ~/.claude/skills/claude-books/scripts/books.py --db books/books.db backup /Volumes/USB
+```
+
+That saves one dated zip with the database and the original invoice files. It is safe while the dashboard is open.
+The zip is not encrypted and holds bank details, so keep it somewhere private. To restore, unzip it into an empty
+folder and use the `books.db` inside it.
 
 ## Receipts and petty cash
 
@@ -169,7 +184,9 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
   and the dashboard refuses the name "claude".
 - Arithmetic checks (line items vs subtotal, subtotal + tax vs total, quantity x price, due before issue,
   overpaid) show as warnings on the invoice instead of blocking it, so a person decides.
-- Duplicates (same kind, party and number) are refused.
+- Duplicates (same kind, party and number) are refused. The same number and total under another spelling of the
+  vendor, or on the same date, gets a **possible duplicate** warning.
+- An issue date more than a month ahead or a year back shows as a warning: often the year was misread.
 - Bank details read from an invoice start **unverified**. Only a person can verify them, with a note on how they
   were confirmed. If a vendor's invoice asks for payment to a different account from the verified one, it is
   flagged **BANK DETAILS CHANGED**, the classic invoice-fraud pattern. IBANs and BICs are checked for format and
@@ -211,6 +228,10 @@ python3 tests/country_eval.py grade /tmp/books-eval
 
 Each run starts from a fresh database with only the company profile, so Claude researches the rules every time.
 Add a case to the JSON file for each new country or mistake you want covered.
+
+## Security
+
+Found a security problem? Please report it privately: see [SECURITY.md](SECURITY.md).
 
 ## License
 
