@@ -1,3 +1,5 @@
 books/
 __pycache__/
 *.db
+.archify/
+graphify-out/
