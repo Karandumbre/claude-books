@@ -11,6 +11,10 @@ A Claude skill for small-business payables and receivables.
 
 Every change is logged with who made it, Claude or a named person.
 
+![The Review tab: bills Claude read, waiting for a person. One asks for payment to a new bank account, so it is flagged.](docs/dashboard.png)
+
+*Made-up company and bills.*
+
 No server to host, no account, no dependencies: Python 3.10+ and one `.db` file.
 
 ## Install
