@@ -51,6 +51,7 @@ from pathlib import Path
 
 SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 KINDS = ("payable", "receivable")
+MAX_CENTS = 10 ** 15  # ten trillion; beyond this is a misread number, and sums must fit SQLite's integers
 STATUSES = ("needs_review", "approved", "rejected")
 EDITABLE = ("kind", "party", "number", "issue_date", "due_date", "currency",
             "subtotal", "tax", "total", "notes", "place_of_supply", "tax_split", "account", "reverse_charge",
@@ -158,7 +159,13 @@ def to_cents(value, field):
         raise ValueError(f"{field}: not a plain number: {value!r} (use 1234.50, no symbols or separators)")
     if not d.is_finite():
         raise ValueError(f"{field}: not a number: {value!r}")
-    return int((d * 100).quantize(Decimal(1), ROUND_HALF_UP))
+    return round_cents(d * 100, field)
+
+
+def round_cents(cents, field):
+    if abs(cents) >= MAX_CENTS:
+        raise ValueError(f"{field}: too large")
+    return int(cents.quantize(Decimal(1), ROUND_HALF_UP))
 
 
 def to_date(value, field):
@@ -297,6 +304,11 @@ def upsert_party(conn, party, kind):
 def ingest(conn, data, actor="claude"):
     """Validate one extracted invoice and store it as needs_review. Returns the invoice row."""
     actor = to_actor(actor)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object for each invoice")
+    for key, kind_of, what in (("seller", dict, "an object"), ("buyer", dict, "an object"), ("lines", list, "a list")):
+        if data.get(key) and not isinstance(data[key], kind_of):
+            raise ValueError(f"{key}: must be {what}")
     errors = []
 
     def check(fn):
@@ -361,19 +373,24 @@ def ingest(conn, data, actor="claude"):
     lines = []
     for n, line in enumerate(data.get("lines") or [], 1):
         f = f"lines[{n}]"
+        if not isinstance(line, dict):
+            errors.append(f"{f}: must be an object")
+            continue
         desc = str(line.get("description") or "").strip()
         if not desc:
             errors.append(f"{f}.description: required")
         qty = line.get("quantity")
         try:
-            qty = float(Decimal(str(qty))) if qty not in (None, "") else None
+            qty = Decimal(str(qty)) if qty not in (None, "") else None
+            if qty is not None and not qty.is_finite():
+                raise InvalidOperation
         except InvalidOperation:
-            errors.append(f"{f}.quantity: not a number: {qty!r}")
+            errors.append(f"{f}.quantity: not a number: {line['quantity']!r}")
             qty = None
         unit = check(lambda: to_cents(line.get("unit_price"), f"{f}.unit_price"))
         amount = check(lambda: to_cents(line.get("amount"), f"{f}.amount"))
         if amount is None and qty is not None and unit is not None:
-            amount = round(qty * unit)
+            amount = check(lambda: round_cents(qty * unit, f"{f}.amount"))
         if amount is None:
             errors.append(f"{f}.amount: required (or give quantity and unit_price)")
         rate = line.get("tax_rate")
@@ -384,8 +401,8 @@ def ingest(conn, data, actor="claude"):
         except InvalidOperation:
             errors.append(f"{f}.tax_rate: a percentage from 0 to 100: {rate!r}")
             rate = None
-        lines.append((desc, qty, unit, amount, rate, str(line.get("code") or "").strip() or None,
-                      str(line.get("unit") or "").strip() or None))
+        lines.append((desc, None if qty is None else float(qty), unit, amount, rate,
+                      str(line.get("code") or "").strip() or None, str(line.get("unit") or "").strip() or None))
 
     if errors:
         raise ValueError("invoice not saved:\n  " + "\n  ".join(errors))
@@ -926,7 +943,11 @@ def price_lines(lines):
             errors.append(str(e)); continue
         if unit is None:
             errors.append(f"{f}.unit_price: required"); continue
-        rows.append((desc, float(qty), unit, int((qty * unit).quantize(Decimal(1), ROUND_HALF_UP)), float(rate),
+        try:
+            amount = round_cents(qty * unit, f"{f}.amount")
+        except ValueError as e:
+            errors.append(str(e)); continue
+        rows.append((desc, float(qty), unit, amount, float(rate),
                      str(line.get("code") or "").strip() or None, str(line.get("unit") or "").strip() or None))
     if errors:
         raise ValueError("\n  ".join(errors))
@@ -1147,6 +1168,59 @@ DOC_CSS = """  body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans
 """
 
 
+def doc_page(conn, doc, lines, party, title, to, banner="", top="", ref="", until="", bottom="", stored_tax=False):
+    """The printed page of an invoice, quote or purchase order. top, ref, until and bottom are HTML; stored_tax shows
+    the document's own tax amount instead of working it out from the lines."""
+    co = get_company(conn) or {}
+    money = lambda c: f"{doc['currency']} {c / 100:,.2f}"
+    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"],
+             l["unit"]) for l in lines]
+    rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
+    has_code = any(r[5] for r in rows)
+    split = json.loads(doc["tax_split"]) if doc["tax_split"] else None
+    lines_html = "".join(
+        f"<tr><td>{esc(r[0])}</td>{f'<td>{esc(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}{' ' + esc(r[6]) if r[6] else ''}</td>"
+        f"<td class=n>{'' if r[2] is None else money(r[2])}</td>"
+        f"<td class=n>{'' if r[4] is None else f'{r[4]:g}%'}</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
+    tax_html = f"<tr><td>Tax</td><td class=n>{money(doc['tax_cents'])}</td></tr>" if stored_tax else "".join(
+        "".join(f"<tr><td>{esc(name)} {part_rate:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>"
+                for name, part_rate, t in g[2]) if g[2] else
+        f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
+        for rate, g in sorted(tax_by_rate(rows, split).items()))
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(doc['number'])}</title>
+<style>
+{DOC_CSS}</style></head><body>
+{f'<div class="banner">{esc(banner)}</div>' if banner else ''}
+{top}
+<div class="top">
+  <div><h1>{esc(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
+    {f"<div>VAT / tax ID: {esc(co['tax_id'])}</div>" if co.get('tax_id') else ''}
+    {f"<div>Registration: {esc(co['registration_no'])}</div>" if co.get('registration_no') else ''}
+    {f"<div>{esc(co['email'])}</div>" if co.get('email') else ''}</div>
+  <div style="text-align:right"><h1>{esc(title)}</h1><div><strong>{esc(doc['number'])}</strong></div>
+    {ref}
+    <div>Date: {esc(doc['issue_date'])}</div>{until}
+    {f"<div>Place of supply: {esc(doc['place_of_supply'])}</div>" if doc['place_of_supply'] else ''}</div>
+</div>
+<div><span class="mut">{to}</span><br><strong>{esc(party['name'])}</strong><br>{br(party['address'])}
+  {f"<br>VAT / tax ID: {esc(party['tax_id'])}" if party['tax_id'] else ''}</div>
+<table><thead><tr><th>Description</th>{f"<th>{esc(rules.get('item_code_name') or 'Code')}</th>" if has_code else ''}<th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
+<tbody>{lines_html}</tbody></table>
+<table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(doc['subtotal_cents'])}</td></tr>{tax_html}
+<tr><td>Total</td><td class=n>{money(doc['total_cents'])}</td></tr></tbody></table>
+{f"<p>{br(doc['notes'])}</p>" if doc['notes'] else ''}
+{bottom}
+</body></html>"""
+
+
+def esc(value):
+    return html.escape(str(value or ""))
+
+
+def br(value):
+    return esc(value).replace("\n", "<br>")
+
+
 def render_invoice(conn, inv_id):
     """A self-contained printable HTML page of an invoice we send. Print or convert it to PDF."""
     d = get_invoice(conn, inv_id)
@@ -1154,23 +1228,15 @@ def render_invoice(conn, inv_id):
     if i["kind"] != "receivable":
         raise ValueError("only invoices you send can be rendered")
     co = get_company(conn) or {}
-    cust = get_contact(conn, i["party_id"])["contact"]
-    e = lambda v: html.escape(str(v or ""))
-    br = lambda v: e(v).replace("\n", "<br>")
-    money = lambda c: f"{i['currency']} {c / 100:,.2f}"
-    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"], l["item_code"],
-             l["unit"]) for l in d["lines"]]
     rules = (get_rules(conn, co.get("country")) or {}).get("rules", {})
-    has_code = any(r[5] for r in rows)
-    split = json.loads(i["tax_split"]) if i["tax_split"] else None
     acct = d["pay_to"] if d["pay_to"] and d["pay_to"]["status"] == "verified" else our_bank_account(conn, i["currency"])
     ei = json.loads(i["e_invoice"]) if i["e_invoice"] else {}
     qr = ei.get("qr_image") if str(ei.get("qr_image", "")).startswith("data:image/") else None
-    ei_html = (f"""<div class="einv">{f'<img src="{e(qr)}" alt="Signed QR code" width="140" height="140">' if qr else ''}
-<div>{f"<div>IRN: <code>{e(ei['irn'])}</code></div>" if ei.get('irn') else ''}
-{f"<div>Ack no: {e(ei['ack_no'])}{' · ' + e(ei['ack_date']) if ei.get('ack_date') else ''}</div>" if ei.get('ack_no') else ''}
-{f"<div>E-way bill: {e(ei['ewb_no'])}{' · ' + e(ei['ewb_date']) if ei.get('ewb_date') else ''}"
- f"{' · valid until ' + e(ei['ewb_valid_until']) if ei.get('ewb_valid_until') else ''}</div>" if ei.get('ewb_no') else ''}
+    ei_html = (f"""<div class="einv">{f'<img src="{esc(qr)}" alt="Signed QR code" width="140" height="140">' if qr else ''}
+<div>{f"<div>IRN: <code>{esc(ei['irn'])}</code></div>" if ei.get('irn') else ''}
+{f"<div>Ack no: {esc(ei['ack_no'])}{' · ' + esc(ei['ack_date']) if ei.get('ack_date') else ''}</div>" if ei.get('ack_no') else ''}
+{f"<div>E-way bill: {esc(ei['ewb_no'])}{' · ' + esc(ei['ewb_date']) if ei.get('ewb_date') else ''}"
+ f"{' · valid until ' + esc(ei['ewb_valid_until']) if ei.get('ewb_valid_until') else ''}</div>" if ei.get('ewb_no') else ''}
 {'' if qr or not ei.get('irn') else '<div class="mut">QR code image not saved yet</div>'}</div></div>""" if ei else "")
     title = DOC_TITLES[i["doc_type"]]
     title = rules.get("invoice_title") or title if i["doc_type"] == "invoice" else rules.get(f"{i['doc_type']}_title") or title
@@ -1178,45 +1244,14 @@ def render_invoice(conn, inv_id):
         acct = None  # nothing to pay
     banner = (f"DRAFT: not a valid {DOC_TITLES[i['doc_type']].lower()}" if i["issue_state"] == "draft"
               else "VOID" if i["status"] == "rejected" else "")
-    lines_html = "".join(
-        f"<tr><td>{e(r[0])}</td>{f'<td>{e(r[5])}</td>' if has_code else ''}<td class=n>{'' if r[1] is None else f'{r[1]:g}'}{' ' + e(r[6]) if r[6] else ''}</td>"
-        f"<td class=n>{'' if r[2] is None else money(r[2])}</td>"
-        f"<td class=n>{'' if r[4] is None else f'{r[4]:g}%'}</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
-    tax_html = "".join(
-        "".join(f"<tr><td>{e(name)} {part_rate:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>"
-                for name, part_rate, t in g[2]) if g[2] else
-        f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
-        for rate, g in sorted(tax_by_rate(rows, split).items()))
-    if not rows or i["issue_state"] is None:  # invoices recorded from elsewhere: show the stored tax
-        tax_html = f"<tr><td>Tax</td><td class=n>{money(i['tax_cents'])}</td></tr>"
-    pay_html = (f"<p><strong>Payment</strong><br>{e(acct['account_holder'] or co.get('legal_name'))}<br>"
-                f"{'IBAN ' + e(acct['iban']) if acct['iban'] else e(acct['account_number']) + ' ' + e(acct['bank_code'])}"
-                f"{'<br>BIC ' + e(acct['bic']) if acct['bic'] else ''}{'<br>' + e(acct['bank_name']) if acct['bank_name'] else ''}"
-                f"<br>Reference: {e(i['number'])}</p>") if acct else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{e(i['number'])}</title>
-<style>
-{DOC_CSS}</style></head><body>
-{f'<div class="banner">{e(banner)}</div>' if banner else ''}
-{ei_html}
-<div class="top">
-  <div><h1>{e(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
-    {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
-    {f"<div>Registration: {e(co['registration_no'])}</div>" if co.get('registration_no') else ''}
-    {f"<div>{e(co['email'])}</div>" if co.get('email') else ''}</div>
-  <div style="text-align:right"><h1>{e(title)}</h1><div><strong>{e(i['number'])}</strong></div>
-    {f"<div>For invoice {e(d['original']['number'])} of {e(d['original']['issue_date'])}</div>" if d['original'] else ''}
-    <div>Date: {e(i['issue_date'])}</div>{f"<div>Due: {e(i['due_date'])}</div>" if i['due_date'] else ''}
-    {f"<div>Place of supply: {e(i['place_of_supply'])}</div>" if i['place_of_supply'] else ''}</div>
-</div>
-<div><span class="mut">Bill to</span><br><strong>{e(cust['name'])}</strong><br>{br(cust['address'])}
-  {f"<br>VAT / tax ID: {e(cust['tax_id'])}" if cust['tax_id'] else ''}</div>
-<table><thead><tr><th>Description</th>{f"<th>{e(rules.get('item_code_name') or 'Code')}</th>" if has_code else ''}<th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
-<tbody>{lines_html}</tbody></table>
-<table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(i['subtotal_cents'])}</td></tr>{tax_html}
-<tr><td>Total</td><td class=n>{money(i['total_cents'])}</td></tr></tbody></table>
-{f"<p>{br(i['notes'])}</p>" if i['notes'] else ''}
-{pay_html}
-</body></html>"""
+    pay_html = (f"<p><strong>Payment</strong><br>{esc(acct['account_holder'] or co.get('legal_name'))}<br>"
+                f"{'IBAN ' + esc(acct['iban']) if acct['iban'] else esc(acct['account_number']) + ' ' + esc(acct['bank_code'])}"
+                f"{'<br>BIC ' + esc(acct['bic']) if acct['bic'] else ''}{'<br>' + esc(acct['bank_name']) if acct['bank_name'] else ''}"
+                f"<br>Reference: {esc(i['number'])}</p>") if acct else ""
+    ref = f"<div>For invoice {esc(d['original']['number'])} of {esc(d['original']['issue_date'])}</div>" if d["original"] else ""
+    return doc_page(conn, i, d["lines"], get_contact(conn, i["party_id"])["contact"], title, "Bill to", banner, ei_html, ref,
+                    f"<div>Due: {esc(i['due_date'])}</div>" if i["due_date"] else "", pay_html,
+                    stored_tax=not d["lines"] or i["issue_state"] is None)  # recorded from elsewhere: keep its tax
 
 
 def set_e_invoice(conn, inv_id, fields, actor="claude"):
@@ -1481,6 +1516,12 @@ def parse_ubl(data, file_name):
     t = lambda el, path: (el.findtext(path, namespaces=UBL_NS) or "").strip() if el is not None else ""
     cur = t(root, "cbc:DocumentCurrencyCode")
 
+    def amount(el, path):  # exact, unlike to_cents: unit prices may have more than two decimals
+        text = t(el, path)
+        if text:
+            to_cents(text, path)  # refuses text, infinite and absurdly large numbers
+        return Decimal(text) if text else None
+
     def party(path):
         p = root.find(path + "/cac:Party", UBL_NS)
         if p is None:
@@ -1510,26 +1551,22 @@ def parse_ubl(data, file_name):
                 if tt.find("cbc:TaxAmount", UBL_NS) is not None and tt.find("cbc:TaxAmount", UBL_NS).get("currencyID") == cur), None)
     lines = []
     for il in root.findall("cac:InvoiceLine", UBL_NS):
-        price = t(il, "cac:Price/cbc:PriceAmount")
-        base = t(il, "cac:Price/cbc:BaseQuantity") or "1"
-        try:
-            unit_price = Decimal(price) / Decimal(base) if price else None
-        except (InvalidOperation, ZeroDivisionError):
-            unit_price = None
+        price = amount(il, "cac:Price/cbc:PriceAmount")
+        unit_price = price / (amount(il, "cac:Price/cbc:BaseQuantity") or 1) if price is not None else None
         q = il.find("cbc:InvoicedQuantity", UBL_NS)
         lines.append({k: v for k, v in {
             "description": t(il, "cac:Item/cbc:Name") or t(il, "cac:Item/cbc:Description") or f"Line {t(il, 'cbc:ID')}",
             "quantity": t(il, "cbc:InvoicedQuantity"),
-            "unit_price": f"{unit_price.normalize():f}" if unit_price is not None and unit_price == unit_price.quantize(Decimal("0.01")) else None,
+            "unit_price": f"{unit_price.normalize():f}" if unit_price is not None and unit_price.normalize().as_tuple().exponent >= -2 else None,
             "amount": t(il, "cbc:LineExtensionAmount"),
             "tax_rate": t(il, "cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"),
             "code": t(il, "cac:Item/cac:CommodityClassification/cbc:ItemClassificationCode") or None,
             "unit": q.get("unitCode") if q is not None else None}.items() if v not in (None, "")})
     for ac in root.findall("cac:AllowanceCharge", UBL_NS):  # document-level discounts and charges become lines
         charge = t(ac, "cbc:ChargeIndicator") == "true"
-        amount = Decimal(t(ac, "cbc:Amount") or "0")
+        value = amount(ac, "cbc:Amount") or Decimal(0)
         lines.append({"description": t(ac, "cbc:AllowanceChargeReason") or ("Charge" if charge else "Discount"),
-                      "amount": f"{amount if charge else -amount:f}",
+                      "amount": f"{value if charge else -value:f}",
                       "tax_rate": t(ac, "cac:TaxCategory/cbc:Percent")})
     notes = [n.text.strip() for n in root.findall("cbc:Note", UBL_NS) if (n.text or "").strip()]
     for label, path in (("Buyer reference", "cbc:BuyerReference"), ("Order", "cac:OrderReference/cbc:ID"),
@@ -1537,7 +1574,7 @@ def parse_ubl(data, file_name):
         if t(root, path):
             notes.append(f"{label}: {t(root, path)}")
     payable, inclusive = t(total, "cbc:PayableAmount"), t(total, "cbc:TaxInclusiveAmount")
-    if payable and inclusive and Decimal(payable) != Decimal(inclusive):
+    if payable and inclusive and amount(total, "cbc:PayableAmount") != amount(total, "cbc:TaxInclusiveAmount"):
         notes.append(f"Amount due on the e-invoice is {payable} {cur} (prepaid or rounding)")
     notes.append(f"Imported from the UBL e-invoice {file_name}, not read by a model.")
     reverse = any(t(st, "cac:TaxCategory/cbc:ID") == "AE" for st in (tax.findall("cac:TaxSubtotal", UBL_NS) if tax is not None else []))
@@ -2337,6 +2374,7 @@ def link_po(conn, inv_id, po_number):
 def po_check(conn, inv_id):
     """Two-way match: does the bill agree with its purchase order? Prices and quantities per line (matched by item
     code, else description), lines not ordered, and the total billed against the order so far."""
+    before = conn.execute("SELECT detail FROM invoice_checks WHERE invoice_id = ? AND rule = ?", (inv_id, PO_RULE)).fetchone()
     conn.execute("DELETE FROM invoice_checks WHERE invoice_id = ? AND rule = ?", (inv_id, PO_RULE))
     bill = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
     d = get_order(conn, bill["order_id"])
@@ -2346,16 +2384,22 @@ def po_check(conn, inv_id):
         issues.append(f"the PO is to {po['party']}")
     if bill["currency"] != po["currency"]:
         issues.append(f"currency {bill['currency']}, the PO is in {po['currency']}")
-    if po["status"] in ("declined", "closed"):
+    # An edit checks a linked bill again: a PO closed since it was linked is normal, one closed before is not.
+    if po["status"] == "declined" or po["status"] == "closed" and (not before or "the PO is closed" in before["detail"]):
         issues.append(f"the PO is {po['status']}")
     key = lambda code, desc: ("code", code.strip().upper()) if code else ("desc", norm_name(desc))
-    ordered = {key(l["item_code"], l["description"]): l for l in d["lines"]}
+    ordered = {}
+    for l in d["lines"]:
+        ordered.setdefault(key(l["item_code"], l["description"]), []).append(l)
     for l in conn.execute("SELECT * FROM line_items WHERE invoice_id = ? ORDER BY id", (inv_id,)):
-        o = ordered.get(key(l["item_code"], l["description"]))
-        if not o:
+        same = ordered.get(key(l["item_code"], l["description"]))
+        if not same:
             issues.append(f"not on the PO: {l['description']}")
             continue
-        if l["unit_price_cents"] is not None and abs(l["unit_price_cents"] - o["unit_price_cents"]) > 0:
+        # The order may list one item several times, e.g. at two prices: compare with the line that fits best.
+        o = min(same, key=lambda o: (l["unit_price_cents"] not in (None, o["unit_price_cents"]),
+                                     (l["quantity"] or 0) > o["quantity"]))
+        if l["unit_price_cents"] is not None and l["unit_price_cents"] != o["unit_price_cents"]:
             issues.append(f"{l['description']}: unit price {money(l['unit_price_cents'])}, PO {money(o['unit_price_cents'])}")
         if l["quantity"] is not None and l["quantity"] > o["quantity"]:
             issues.append(f"{l['description']}: quantity {l['quantity']:g}, PO ordered {o['quantity']:g}")
@@ -2372,43 +2416,12 @@ def po_check(conn, inv_id):
 def render_order(conn, order_id):
     """A printable HTML page of a quote or purchase order."""
     d = get_order(conn, order_id)
-    o, co = d["order"], get_company(conn) or {}
-    party = get_contact(conn, o["party_id"])["contact"]
-    e = lambda v: html.escape(str(v or ""))
-    br = lambda v: e(v).replace("\n", "<br>")
-    money = lambda c: f"{o['currency']} {c / 100:,.2f}"
-    rows = [(l["description"], l["quantity"], l["unit_price_cents"], l["amount_cents"], l["tax_rate"]) for l in d["lines"]]
-    split = json.loads(o["tax_split"]) if o["tax_split"] else None
-    title = ORDER_KINDS[o["kind"]]["title"]
-    tax_html = "".join(
-        "".join(f"<tr><td>{e(n)} {r:g}% on {money(g[0])}</td><td class=n>{money(t)}</td></tr>" for n, r, t in g[2])
-        if g[2] else f"<tr><td>Tax {rate:g}% on {money(g[0])}</td><td class=n>{money(g[1])}</td></tr>"
-        for rate, g in sorted(tax_by_rate(rows, split).items()))
-    lines_html = "".join(
-        f"<tr><td>{e(r[0])}</td><td class=n>{r[1]:g}</td><td class=n>{money(r[2])}</td>"
-        f"<td class=n>{r[4]:g}%</td><td class=n>{money(r[3])}</td></tr>" for r in rows)
-    until = ("Valid until" if o["kind"] == "quote" else "Deliver by")
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{e(o['number'])}</title>
-<style>
-{DOC_CSS}</style></head><body>
-{'<div class="banner">DECLINED</div>' if o['status'] == 'declined' else ''}
-<div class="top">
-  <div><h1>{e(co.get('legal_name'))}</h1><div>{br(co.get('address'))}</div>
-    {f"<div>VAT / tax ID: {e(co['tax_id'])}</div>" if co.get('tax_id') else ''}
-    {f"<div>{e(co['email'])}</div>" if co.get('email') else ''}</div>
-  <div style="text-align:right"><h1>{e(title)}</h1><div><strong>{e(o['number'])}</strong></div>
-    <div>Date: {e(o['issue_date'])}</div>{f"<div>{until}: {e(o['valid_until'])}</div>" if o['valid_until'] else ''}
-    {f"<div>Place of supply: {e(o['place_of_supply'])}</div>" if o['place_of_supply'] else ''}</div>
-</div>
-<div><span class="mut">{'To' if o['kind'] == 'quote' else 'Supplier'}</span><br><strong>{e(party['name'])}</strong><br>{br(party['address'])}
-  {f"<br>VAT / tax ID: {e(party['tax_id'])}" if party['tax_id'] else ''}</div>
-<table><thead><tr><th>Description</th><th class=n>Qty</th><th class=n>Unit price</th><th class=n>Tax</th><th class=n>Amount</th></tr></thead>
-<tbody>{lines_html}</tbody></table>
-<table class="totals"><tbody><tr><td>Subtotal</td><td class=n>{money(o['subtotal_cents'])}</td></tr>{tax_html}
-<tr><td>Total</td><td class=n>{money(o['total_cents'])}</td></tr></tbody></table>
-{f"<p>{br(o['notes'])}</p>" if o['notes'] else ''}
-{f"<p>Please put our order number <strong>{e(o['number'])}</strong> on your invoice.</p>" if o['kind'] == 'purchase_order' else ''}
-</body></html>"""
+    o = d["order"]
+    quote = o["kind"] == "quote"
+    until = (f"<div>{'Valid until' if quote else 'Deliver by'}: {esc(o['valid_until'])}</div>" if o["valid_until"] else "")
+    ask = "" if quote else f"<p>Please put our order number <strong>{esc(o['number'])}</strong> on your invoice.</p>"
+    return doc_page(conn, o, d["lines"], get_contact(conn, o["party_id"])["contact"], ORDER_KINDS[o["kind"]]["title"],
+                    "To" if quote else "Supplier", "DECLINED" if o["status"] == "declined" else "", until=until, bottom=ask)
 
 
 # ---------- reads ----------
@@ -2570,7 +2583,7 @@ def main(argv=None):
                         try:
                             out.append({"saved": ingest(conn, d, a.actor)})
                         except ValueError as e:
-                            out.append({"error": str(e), "number": d.get("number")})
+                            out.append({"error": str(e), "number": d.get("number") if isinstance(d, dict) else None})
                     if any("error" in o for o in out):
                         print(json.dumps(out, indent=2, default=str))
                         return 1

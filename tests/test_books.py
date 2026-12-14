@@ -64,6 +64,31 @@ class BooksTest(unittest.TestCase):
             self.assertIn(part, msg)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0], 0)
 
+    def test_bad_input_gives_an_error_not_a_crash(self):
+        line = {"description": "x", "quantity": "1", "unit_price": "1"}
+        for data, message in ((["oops"], "expected a JSON object"), ({**SAMPLE, "lines": ["oops"]}, r"lines\[1\]: must be an object"),
+                              ({**SAMPLE, "lines": {"a": 1}}, "lines: must be a list"), ({**SAMPLE, "seller": "Acme"}, "seller: must be"),
+                              ({**SAMPLE, "lines": [{**line, "quantity": "Infinity"}]}, "quantity: not a number"),
+                              ({**SAMPLE, "lines": [{**line, "quantity": "NaN"}]}, "quantity: not a number"),
+                              ({**SAMPLE, "lines": [{**line, "quantity": "1e30"}]}, "amount: too large"),
+                              ({**SAMPLE, "total": "1e30"}, "total: too large")):
+            with self.assertRaisesRegex(ValueError, message):
+                books.ingest(self.conn, data)
+        with self.assertRaisesRegex(ValueError, "amount: too large"):
+            books.price_lines([{**line, "quantity": "1e30"}])
+        f, out = Path(self.tmp.name) / "list.json", io.StringIO()
+        f.write_text(json.dumps([SAMPLE, "oops"]))
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(books.main(["--db", str(self.db), "ingest", str(f)]), 1)
+        saved, refused = json.loads(out.getvalue())  # the good one is saved and reported
+        self.assertEqual((saved["saved"]["number"], refused["number"]), (SAMPLE["number"], None))
+
+    def test_line_amounts_round_half_up_like_our_own_invoices(self):
+        line = {"description": "x", "quantity": "0.5", "unit_price": "0.25"}
+        row = books.ingest(self.conn, {**SAMPLE, "lines": [line]})
+        self.assertEqual(books.get_invoice(self.conn, row["id"])["lines"][0]["amount_cents"], 13)
+        self.assertEqual(books.price_lines([line])[0][3], 13)
+
     def test_duplicate_refused_case_insensitive_party(self):
         books.ingest(self.conn, SAMPLE)
         with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -964,6 +989,31 @@ class OrderTest(unittest.TestCase):
         self.assertEqual(books.get_row(self.conn, lost["id"])["order_id"], po["id"])
         with self.assertRaisesRegex(ValueError, "matched against the vendor's bill"):
             books.invoice_from_quote(self.conn, po["id"])
+
+    def test_correct_bill_gets_no_purchase_order_warning(self):
+        lines = [{"description": "Cable", "quantity": "5", "unit_price": "10"},
+                 {"description": "Cable", "quantity": "2", "unit_price": "20"}]  # one item, two prices
+        po = books.create_order(self.conn, {"type": "purchase_order", "vendor": {"name": SAMPLE["seller"]["name"]},
+                                            "currency": SAMPLE["currency"], "lines": lines})["order"]
+        data = {**SAMPLE, "po_number": po["number"], "subtotal": "90", "tax": "0", "total": "90", "lines": lines}
+        bill = books.ingest(self.conn, data)
+        self.assertEqual(bill["flags"], "")
+        books.set_order_status(self.conn, po["id"], "closed", "Priya")
+        books.update_invoice(self.conn, bill["id"], {"notes": "paid by card"}, "Priya")
+        self.assertEqual(books.get_row(self.conn, bill["id"])["flags"], "")
+        late = books.ingest(self.conn, {**data, "number": "late", "lines": [{**lines[0], "unit_price": "12"}, {**lines[1], "quantity": "3"}]})
+        for text in ("the PO is closed", "unit price 12.00", "quantity 3, PO ordered 2"):
+            self.assertIn(text, late["flags"])
+        books.update_invoice(self.conn, late["id"], {"notes": "x"}, "Priya")
+        self.assertIn("the PO is closed", books.get_row(self.conn, late["id"])["flags"])
+
+    def test_quote_prints_codes_and_units(self):
+        books.set_company(self.conn, {"registration_no": "KVK 12345678"}, "Priya")
+        q = books.create_order(self.conn, {"type": "quote", "customer": {"name": "Fern"}, "lines": [
+            {"description": "Pipe", "code": "7306", "quantity": "10", "unit": "NOS", "unit_price": "4"}]})["order"]
+        page = books.render_order(self.conn, q["id"])
+        for text in ("7306", "10 NOS", "KVK 12345678"):
+            self.assertIn(text, page)
 
     def test_cli(self):
         f = Path(self.tmp.name) / "q.json"

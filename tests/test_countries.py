@@ -168,6 +168,10 @@ class PeppolTest(CountryTest):
         self.assertEqual([(l["description"], l["amount_cents"], l["unit"]) for l in lines],
                          [("Desk", 100000, "H87"), ("Early order", -10000, None)])
         self.assertEqual(books.get_contact(self.conn, bill["party_id"])["contact"]["peppol_id"], "0106:11223344")
+        for good, bad in ((">100.00<", ">1,00<"), (">1089.00</cbc:PayableAmount", ">lots</cbc:PayableAmount"),
+                          (">250.00<", ">1e40<"), (">250.00<", ">NaN<")):  # an error naming the field, not a crash
+            with self.assertRaisesRegex(ValueError, "Amount: (not a|too large)"):
+                books.parse_ubl(xml.replace(good, bad).encode(), "ka-9.xml")
 
 
 class IndiaTest(CountryTest):
