@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+concurrency:  # one release job at a time
+  group: tests-${{ github.ref }}
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -22,3 +25,24 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover tests -v
+
+  # A new version at the top of CHANGELOG.md becomes a GitHub release once all tests pass on main.
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          parts=$(python3 .github/release.py "$RUNNER_TEMP/notes.md")  # stops the job if the section is malformed
+          IFS=$'\t' read -r version title <<< "$parts"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released; add a new section to CHANGELOG.md to release again"
+            exit 0
+          fi
+          gh release create "v$version" --target "$GITHUB_SHA" --title "claude-books $version: $title" \
+            --notes-file "$RUNNER_TEMP/notes.md" --latest

@@ -70,4 +70,10 @@ Please keep these in every change:
 - Run `python3 -m unittest discover tests` before you push.
 - If you change what Claude does, update `SKILL.md` (or the matching file in `reference/`); if you change what users see, update `README.md`.
 
+## Releases
+
+Add a section at the top of `CHANGELOG.md`, like `## 0.4.3: faster imports`, with the notes under it. When it reaches
+main and the tests pass, GitHub publishes release v0.4.3 from it, and the website shows it. Raise the last number for
+fixes and the middle one for new features.
+
 By contributing you agree your work is released under the MIT license.

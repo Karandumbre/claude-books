@@ -1,0 +1,134 @@
+# Changelog
+
+Each release gets a section at the top: `## X.Y.Z: short title`, then its notes. Once that reaches main and the
+tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
+section are not released yet.
+
+## 0.4.2: tax report and GSTR-2B fixes, safer dashboard
+
+A small fix release.
+
+**Fixed**
+- The tax report no longer counts unsent draft invoices as invoices still to review. A draft gets the date it is issued, so it never belongs to an earlier period. A November draft used to make the November report say "1 invoice(s) dated in this period still need review".
+- The India GSTR-2B check refuses a filing that lists the same supplier invoice twice, naming the row. Before, it silently kept the last row, which could be the old amounts.
+
+**Safer dashboard**
+- The dashboard now tells the browser to run only its own script, and print pages no script at all. Text from an invoice can already not run as code; this is a second line of defence if a future change forgets to escape something.
+
+**Good to know**
+- No change to how your books are stored, so updating is safe both ways.
+- This is still an early version. Keep backups, and have an accountant check your tax figures.
+
+## 0.4.1: Claude can't approve, dashboard fixes
+
+A small fix release.
+
+**Fixed**
+- Claude can no longer approve an invoice through the skill's own code. Only the dashboard and the missing CLI command stopped it before. Issuing invoices, approving journals and locking periods already worked this way. Claude can still reject an invoice or send it back for review.
+- If the dashboard remembered a tab that no longer exists, it showed an error ("tabs[state.tab] is not a function") until you clicked a tab. It now opens Review.
+- A request to the dashboard with a JSON list instead of an object got a dropped connection. It now gets a clear error.
+
+**Tests**
+- New tests for the approval rule, and for the guard that refuses requests addressed to any host other than your own computer.
+
+**Good to know**
+- No change to how your books are stored, so updating is safe both ways.
+- This is still an early version. Keep backups, and have an accountant check your tax figures.
+
+## 0.4.0: one-line install, email, other agents
+
+Install in one line, email from your own mailbox, and support for other AI agents.
+
+**New**
+- **One-line install in Claude Code:** `/plugin install bookkeeping --marketplace Karandumbre/claude-books`. Your books stay in your project folder, so updating or removing the plugin never touches them.
+- **Email invoices and reminders:** if your agent has your mailbox connected (for example a Gmail or Outlook connector), it can send issued invoices and payment reminders. It shows you each email first and sends only after you say yes. Without a connector it tells you how to connect one, and gives you the text and file to send yourself.
+- **Python check:** before the first command, the agent checks for Python 3.10 or newer and offers to install it if it is missing.
+- **Other agents:** the skill follows the open Agent Skills format. The README explains how to install it in OpenAI Codex, Gemini CLI, OpenCode and Cursor. It is built and tested with Claude; other agents should work but are untested.
+- **Website** with screenshots of every part: https://claude-books-bjg.pages.dev
+
+**Changed**
+- The dashboard says "the assistant" instead of "Claude", in English and German. The change log still records the agent's entries as `claude`, so existing books work as before.
+
+**Fixed**
+- A contact name or address sent as a group of details instead of plain text was saved as text like `{'name': 'Müller GmbH'}`. It is now refused with a clear message.
+
+**Good to know**
+- No change to how your books are stored, so updating is safe both ways.
+- This is still an early version. Keep backups, and have an accountant check your tax figures.
+
+## 0.3.1: currencies with three decimals
+
+Exact amounts in currencies with three decimals.
+
+**Before you update:** make a backup. This version changes how amounts in the currencies below are stored, once, when your books are next opened. Do not go back to 0.3.0 or older afterwards: they would show these amounts ten times too high. Books without these currencies keep their amounts exactly as they are.
+
+**Fixed**
+- The dinars of Bahrain, Iraq, Jordan, Kuwait, Libya and Tunisia and the Omani rial (BHD, IQD, JOD, KWD, LYD, TND, OMR) now keep three decimals. A bill of KWD 1.234 was saved as 1.23. This covers bills, invoices, quotes, payments, bank lines, the ledger, tax, printing, import and export.
+- Changing an invoice's currency keeps its amounts, also between currencies with two and three decimals.
+
+**Good to know**
+- A third decimal that was rounded away before cannot be brought back: 1.23 becomes 1.230. Correct the bill if the real amount was different.
+- Invoices you already sent keep the tax they were sent with.
+- Peppol e-invoices allow two decimals only, so the export refuses these currencies. Send the PDF instead.
+- This is still an early version. Keep backups, and have an accountant check your tax figures.
+
+## 0.3.0: languages, WhatsApp, and other currencies
+
+Other languages, WhatsApp sharing, and invoices paid in another currency.
+
+**New**
+- **Languages:** switch the dashboard's language, and print each customer's invoices and quotes in theirs. German is included. To add a language, translate one block in `scripts/languages.json`; no code changes. Right-to-left languages work too.
+- **Share on WhatsApp:** opens the chat with the message already written in the customer's language. You attach the PDF and press send.
+- **Paid in another currency:** match a USD invoice to a euro bank line. Give the rate of the invoice date, and the exchange gain or loss is worked out and booked. Part payments, and one line for several invoices, work too.
+
+**Changed**
+- An invoice's currency and type cannot change while a bank line is matched to it. Unmatch the line first.
+
+**Good to know**
+- The German texts have not been checked by a German-speaking accountant yet. Corrections and new languages are welcome as pull requests.
+- Reminder emails, error messages and the change log are still in English.
+- Each currency has its own profit and loss: there is no single report in your main currency yet, and open foreign invoices are not revalued at year end.
+- Amounts have two decimals, so currencies with three, such as the Kuwaiti dinar, are not supported properly.
+- This is still an early version. Keep backups, and have an accountant check your tax figures and how exchange differences are booked.
+
+**Updating from 0.2.0:** make a backup, then run `git pull` in the claude-books folder. Your books are updated the next time they are opened. Do not go back to 0.2.0 after matching a payment in another currency: it does not know about them.
+
+## 0.2.0: getting paid, locked periods, import and export
+
+Getting paid, closing periods, and moving books in and out.
+
+**New**
+- **Recurring invoices:** set one up once and the next draft is made when it is due. A person still issues it.
+- **Payment reminders:** a list of overdue invoices, each with an email ready for you to send.
+- **Pay from the invoice:** a UPI QR code on rupee invoices, or a payment link you add.
+- **Lock past periods:** after a tax return is filed, lock its dates. Nothing that counts in them can change until a person unlocks them and says why.
+- **Export for your accountant:** one zip with CSV tables and files for TallyPrime.
+- **Import from another tool:** contacts and open invoices from CSV, QuickBooks reports and Tally XML. Claude shows you the result before saving, and invoices wait in Review.
+
+**Good to know**
+- The Tally files and the QuickBooks import have not been tried with the real programs yet. Make a backup first. If you can test them, please tell us in [issue 14](https://github.com/Karandumbre/claude-books/issues/14).
+- Try a UPI QR code with a small payment before you send it to customers.
+- This is still an early version. Keep backups, and have an accountant check your tax figures.
+
+**Updating from 0.1.0:** make a backup, then run `git pull` in the claude-books folder. Your books are updated the next time they are opened.
+
+## 0.1.0: first release
+
+Bookkeeping for small businesses, inside Claude. Claude reads your bills and bank statements. A person checks and approves them.
+
+**What it does**
+- Reads bills, receipts and bank statements into one file on your computer
+- Creates invoices, credit notes, quotes and purchase orders
+- Matches bank lines to invoices
+- Warns about changed bank details, possible duplicate bills and wrong totals
+- Shows profit and loss, a balance sheet and who owes you money
+- Prepares data for GST and VAT returns, and Peppol e-invoices
+
+**What it never does:** approve a bill, issue or send an invoice without your OK, or file a tax return.
+
+**Good to know**
+- This is an early version. Keep backups, and have an accountant check your tax figures.
+- It has no login, so run it only on your own computer.
+- Claude reads your documents, so their contents are sent to Anthropic's AI model.
+
+Bookkeepers, accountants and developers are welcome: try it, open an issue or pick one up.
