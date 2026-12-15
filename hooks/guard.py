@@ -49,10 +49,14 @@ def refused(call):
 
 
 if __name__ == "__main__":
+    # Bytes, as utf-8-sig: Windows PowerShell 5.1 puts a byte-order mark in front of what it pipes, and Python on
+    # Windows would otherwise read stdin in the local code page.
     try:
-        call = json.loads(sys.stdin.read() or "{}")
+        call = json.loads(sys.stdin.buffer.read().decode("utf-8-sig", errors="replace") or "{}")
     except ValueError:
-        sys.exit(0)  # not a tool call this hook understands; Claude Code decides as usual
+        # Exit 1 is a hook error the user sees, never a silent pass; hooks.json lets the call go on (onFailure).
+        print("claude-books: the safety hook could not read the tool call", file=sys.stderr)
+        sys.exit(1)
     if isinstance(call, dict) and refused(call):
         print(REFUSED, file=sys.stderr)
         sys.exit(2)

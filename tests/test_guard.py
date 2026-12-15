@@ -51,9 +51,16 @@ class GuardTest(unittest.TestCase):
                 self.assertEqual(run("Bash", command=text).returncode, 0)
         self.assertEqual(run("Write", file_path="invoice.json", content='{"number": "INV-1"}').returncode, 0)
 
-    def test_input_it_does_not_understand_is_let_through(self):
+    def test_input_it_cannot_read_is_a_visible_error(self):
         r = subprocess.run([sys.executable, str(GUARD)], input="not json", capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 1)  # a hook error the user sees; hooks.json lets the call go on
+        self.assertIn("could not read", r.stderr)
+
+    def test_byte_order_mark_is_read(self):
+        """Windows PowerShell 5.1 puts one in front of what it pipes to a program."""
+        call = {"tool_name": "Bash", "tool_input": {"command": "sqlite3 books/books.db \"UPDATE invoices SET status = 1\""}}
+        r = subprocess.run([sys.executable, str(GUARD)], input=b"\xef\xbb\xbf" + json.dumps(call).encode(), capture_output=True)
+        self.assertEqual(r.returncode, 2)
 
     def test_plugin_runs_it(self):
         hooks = json.loads((GUARD.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]
@@ -61,34 +68,46 @@ class GuardTest(unittest.TestCase):
         self.assertIn("hooks/guard.py", hooks["hooks"][0]["command"])
 
     def test_command_finds_a_python(self):
-        """Claude Code runs the command in bash (Git Bash on Windows). Windows may have only py, with a python3 that is
-        the Microsoft Store's stub: it exists, prints a message and fails."""
+        """Claude Code runs the command in sh (Git Bash on Windows), or in PowerShell on Windows without Git Bash.
+        Windows may have only py, with a python3 and python that are the Microsoft Store's stub: they exist, print a
+        message and fail."""
         git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
-        bash = str(git_bash) if os.name == "nt" and git_bash.exists() else shutil.which("bash")
-        if not bash:
-            self.skipTest("no bash")
+        shells = [[str(git_bash), "-c"]] if os.name == "nt" and git_bash.exists() else \
+            [[s, "-c"] for s in ("sh", "bash") if shutil.which(s)]
+        shells += [[s, "-NoProfile", "-NonInteractive", "-Command"] for s in ("powershell", "pwsh") if shutil.which(s)]
         command = json.loads((GUARD.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-        stub = '#!/bin/sh\necho "Python was not found; run without arguments to install from the Microsoft Store" >&2\nexit 9009\n'
-        shim = f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n'
+        exe = Path(sys.executable)
+        stubs = {  # sh scripts for sh and bash, .cmd files for PowerShell on Windows
+            "stub": ('#!/bin/sh\necho "Python was not found; run without arguments to install from the Microsoft Store" >&2\n'
+                     'exit 9009\n', "@echo Python was not found; run without arguments to install from the Microsoft Store 1>&2\r\n"
+                     "@exit /b 9009\r\n"),
+            "shim": (f'#!/bin/sh\nexec "{exe.as_posix()}" "$@"\n', f'@"{exe}" %*\r\n@exit /b %errorlevel%\r\n'),
+        }
         bad = {"tool_name": "Bash", "tool_input": {"command": "sqlite3 books/books.db \"UPDATE invoices SET status = 'approved'\""}}
         ok = {"tool_name": "Bash", "tool_input": {"command": "ls"}}
-        for case, py, want_bad, want_ok in (("normal", None, 2, 0), ("only py", shim, 2, 0), ("no python", stub, 1, 1)):
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
-                path = os.environ["PATH"]
-                if py:  # these shadow the real ones on PATH
-                    for name, text in (("python3", stub), ("python", stub), ("py", py)):
-                        (Path(tmp) / name).write_text(text, encoding="utf-8", newline="\n")
-                        (Path(tmp) / name).chmod(0o755)
-                    path = tmp + os.pathsep + path
-                env = {**os.environ, "PATH": path, "CLAUDE_PLUGIN_ROOT": str(GUARD.parent.parent)}
-                run = lambda call: subprocess.run([bash, "-c", command], input=json.dumps(call), env=env,
-                                                  capture_output=True, text=True)
-                r = run(bad)
-                self.assertEqual(r.returncode, want_bad, r.stderr)
-                self.assertNotIn("Microsoft Store", r.stderr)  # only the message of the Python that ran
-                self.assertIn("Only a person" if want_bad == 2 else "no working Python", r.stderr)
-                self.assertEqual(run(ok).returncode, want_ok)
-
+        for shell in shells:
+            for case, py, want_bad, want_ok in (("normal", None, 2, 0), ("only py", "shim", 2, 0), ("no python", "stub", 1, 1)):
+                with self.subTest(shell=Path(shell[0]).name, case=case), tempfile.TemporaryDirectory() as tmp:
+                    path = os.environ["PATH"]
+                    if py:  # these shadow the real ones on PATH
+                        for name, kind in (("python3", "stub"), ("python", "stub"), ("py", py)):
+                            sh_text, cmd_text = stubs[kind]
+                            (Path(tmp) / name).write_text(sh_text, encoding="utf-8", newline="")
+                            (Path(tmp) / name).chmod(0o755)
+                            if os.name == "nt":
+                                (Path(tmp) / f"{name}.cmd").write_text(cmd_text, encoding="utf-8", newline="")
+                        path = tmp + os.pathsep + path
+                    env = {**os.environ, "PATH": path, "CLAUDE_PLUGIN_ROOT": str(GUARD.parent.parent)}
+                    run = lambda call: subprocess.run([*shell, command], input=json.dumps(call), env=env,
+                                                      capture_output=True, text=True)
+                    r = run(bad)
+                    self.assertEqual(r.returncode, want_bad, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.strip(), "")  # Claude Code reads stdout as JSON
+                    self.assertIn("Only a person" if want_bad == 2 else "no working Python", r.stderr)
+                    if want_bad == 2:
+                        self.assertNotIn("Microsoft Store", r.stderr)
+                    r = run(ok)
+                    self.assertEqual((r.returncode, r.stdout.strip()), (want_ok, ""), r.stderr)
 
 if __name__ == "__main__":
     unittest.main()

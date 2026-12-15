@@ -4,6 +4,17 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.5.2: the safety hook on Windows without Git Bash
+
+**Fixed**
+- On Windows without Git Bash, Claude Code runs hooks in PowerShell, and there a hook that fails blocks the tool call.
+  The hook's command was written for bash, so it failed, and Claude Code refused every command and file edit. The
+  command now runs in both: sh and bash use the first part, PowerShell the second, and each finds `py`, `python` or
+  `python3`.
+- If the hook cannot start at all, Claude Code now carries on with a hook error instead of refusing everything
+  (`onFailure: continue`, Claude Code 2.1.295 or later).
+- If the hook cannot read a tool call, it now says so as a hook error instead of letting it through silently.
+
 ## 0.5.1: the safety hook on Windows
 
 **Fixed**
