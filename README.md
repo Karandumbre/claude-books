@@ -35,7 +35,11 @@ Claude picks it up automatically. Your books are kept in your project folder, ne
 updating or removing the plugin does not touch them. It needs a local file system, so it
 does not work in the claude.ai web chat, where files do not persist between conversations.
 
-On Windows, type `py` where the commands below say `python3`.
+It needs Python 3.10 or newer. If it is missing, Claude offers to install it. On Windows, type `py` where the
+commands below say `python3`.
+
+If your mailbox is connected to Claude (Gmail or Outlook connector), Claude can email invoices and payment reminders
+from it. It shows you each email first and sends only after you say yes.
 
 ## Use
 

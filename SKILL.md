@@ -12,6 +12,13 @@ in a local dashboard, corrects it and approves it. Only approved invoices count 
 All commands below are run with Python 3.10+ from this skill's folder; `books.py` means `python3 <skill folder>/scripts/books.py`.
 There are no dependencies to install.
 
+**Python.** Before the first command, check it: `python3 --version` (on Windows `py --version`). If it is missing or
+older than 3.10, tell the user it is needed, and with their OK install it from the official source:
+- macOS: `brew install python` if Homebrew is there; otherwise ask the user to run the installer from python.org.
+- Windows: `winget install --id Python.Python.3.13 -e`, then use `py` where these instructions say `python3`.
+- Linux: the distribution's package, e.g. `sudo apt install python3`.
+A command that asks for the user's password (sudo, an installer) is theirs to run: give it to them and wait.
+
 ## Reference files
 
 Read the matching file in `reference/` before that kind of work; this file covers everything else.
@@ -258,9 +265,8 @@ When the user asks you to invoice a customer:
    calendar year and `{fy}` the April-to-March financial year (e.g. `SGT/{fy}/` gives `SGT/2026-27/0001`).
 5. To send it: `books.py render ID` writes a printable HTML file next to the invoice files. Turn it into a PDF with
    what you have (for example a headless browser's print-to-PDF), or ask the user to open
-   "Print / save as PDF" in the dashboard. If you have an email tool, prepare the email with the PDF attached as a
-   **draft** for the user to send, or send it only after the user has approved that exact recipient and text.
-   Then record it: `books.py sent ID --to customer@example.com`.
+   "Print / save as PDF" in the dashboard. Email it as described in **Sending email** below, then record it:
+   `books.py sent ID --to customer@example.com`.
 
 **Paying from the invoice.** If the company has a UPI ID (India), offer once to add it to its bank account:
 `books.py bank add company account_number=... bank_code=<IFSC> upi_id=name@bank` (for an account already on file, give
@@ -322,8 +328,22 @@ the user asks.
 last one was sent. Offer it when the user asks who is late. Adapt the tone and translate it into the customer's
 language, but keep the numbers and dates. Say when a reminder went out only a few days ago. Do not add bank details: the email points to
 the ones on the invoice. First ask whether recent bank payments have been entered, so nobody who paid is chased.
-Prepare it as an email **draft** for the user to send, under the same rule as invoices: never send without
-their OK for that recipient and text. Once it is sent, record it with `books.py reminded ID --to customer@example.com`.
+Send it as described in **Sending email** below. Once it is sent, record it with
+`books.py reminded ID --to customer@example.com`.
+
+## Sending email
+
+Invoices, quotes, purchase orders and reminders go out through the user's own mailbox, never through this skill.
+1. Look for an email tool among your tools (a Gmail or Outlook connector, or another mail tool). If there is none,
+   tell the user they can connect their mailbox in Claude's connector settings (Gmail, Outlook) and you will send it
+   from there; until then, give them the text and the file to send themselves.
+2. Only an **issued** invoice is sent, never a draft. Use the email address on the contact, or ask for it.
+3. Show the user exactly what will go out: from which account, to whom, the subject, the text and the attachment.
+   Send only after they say yes to that message. They may approve a list of reminders in one go, as long as you showed
+   each recipient and text. If they prefer, save it as a draft in their mailbox instead.
+4. If the tool cannot attach files, say so: save a draft for them to attach the PDF, or send the text and let them
+   send the PDF. Never paste bank details into the email; they are on the invoice.
+5. Record it (`books.py sent`, `reminded` or `orderstatus ID sent --to ...`) only after the tool confirms it was sent.
 
 ## Quotes and purchase orders
 
@@ -332,7 +352,7 @@ Neither is owed money, so they stay out of the ledger, aging and tax reports, an
 
 - **Quote:** `books.py order quote.json` with `{"type": "quote", "customer": {"id": 7}, "valid_until": "2027-01-31",
   "lines": [...], "notes": ...}` (lines, `tax_split` and `place_of_supply` as on a draft invoice). Print it with
-  `books.py orderrender ID` and send it like an invoice (draft the email; the user sends), then
+  `books.py orderrender ID` and send it like an invoice (see **Sending email**), then
   `books.py orderstatus ID sent --to ...`. When the customer accepts, `books.py orderstatus ID accepted`: an accepted
   quote is the sales order. `books.py quoteinvoice ID` turns it into a draft invoice with the same lines (a person
   issues it); you can do that more than once for part deliveries, then `orderstatus ID closed`.
