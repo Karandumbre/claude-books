@@ -335,7 +335,7 @@ Send it as described in **Sending email** below. Once it is sent, record it with
 
 Invoices, quotes, purchase orders and reminders go out through the user's own mailbox, never through this skill.
 1. Look for an email tool among your tools (a Gmail or Outlook connector, or another mail tool). If there is none,
-   tell the user they can connect their mailbox in Claude's connector settings (Gmail, Outlook) and you will send it
+   tell the user they can connect their mailbox in their agent's connector settings (Gmail, Outlook) and you will send it
    from there; until then, give them the text and the file to send themselves.
 2. Only an **issued** invoice is sent, never a draft. Use the email address on the contact, or ask for it.
 3. Show the user exactly what will go out: from which account, to whom, the subject, the text and the attachment.

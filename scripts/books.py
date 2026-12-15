@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """claude-books: payables and receivables in one SQLite file.
 
-Claude uses this CLI; dashboard.py imports the same functions. No dependencies beyond Python 3.10+.
+The AI assistant uses this CLI; dashboard.py imports the same functions. No dependencies beyond Python 3.10+.
 
   books.py init
   books.py ingest invoice.json        (or - to read stdin)
@@ -15,7 +15,7 @@ Claude uses this CLI; dashboard.py imports the same functions. No dependencies b
   books.py contact new field=value ... | contact ID [field=value ...]
   books.py bank list [company|CONTACT_ID]
   books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=... upi_id=name@bank]
-  books.py rules [COUNTRY] | rules COUNTRY rules.json   (show, or save Claude's rules for a country)
+  books.py rules [COUNTRY] | rules COUNTRY rules.json   (show, or save the assistant's rules for a country)
   books.py taxcheck ID checks.json                      (replace an invoice's tax checks)
   books.py draft invoice.json | draftlines ID lines.json (draft an invoice to send; a person issues it)
   books.py render ID   (printable HTML of an invoice you send)    books.py sent ID --to EMAIL

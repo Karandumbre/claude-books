@@ -37,11 +37,33 @@ Claude picks it up automatically. Your books are kept in your project folder, ne
 updating or removing the plugin does not touch them. It needs a local file system, so it
 does not work in the claude.ai web chat, where files do not persist between conversations.
 
-It needs Python 3.10 or newer. If it is missing, Claude offers to install it. On Windows, type `py` where the
+### Other agents
+
+The skill follows the open [Agent Skills](https://agentskills.io) format, so any agent that supports it can use it.
+Copy the folder to where your agent looks for skills:
+
+| Agent | Skills folder |
+|---|---|
+| OpenAI Codex, Gemini CLI, OpenCode | `~/.agents/skills/` (all projects) or `.agents/skills/` (one project) |
+| Cursor | `.cursor/skills/` in your project |
+| Others | See [the list of supporting agents](https://agentskills.io/clients) and each one's setup page |
+
+For example:
+
+```bash
+git clone https://github.com/Karandumbre/claude-books.git ~/.agents/skills/claude-books
+```
+
+It is built and tested with Claude. Other agents should work, because the skill is instructions plus plain Python
+scripts, but they have not been tested. Where the docs below say Claude, read your agent.
+
+### What it needs
+
+Python 3.10 or newer. If it is missing, the agent offers to install it. On Windows, type `py` where the
 commands below say `python3`.
 
-If your mailbox is connected to Claude (Gmail or Outlook connector), Claude can email invoices and payment reminders
-from it. It shows you each email first and sends only after you say yes.
+If your agent has your mailbox connected (for example a Gmail or Outlook connector), it can email invoices and
+payment reminders from it. It shows you each email first and sends only after you say yes.
 
 ## Use
 

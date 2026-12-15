@@ -89,7 +89,7 @@
 <main id="main">
   <section id="view-wrap">
     <div class="setup" id="setup" hidden>Set up your company in <button class="link" data-goto="settings">Settings</button>
-      so Claude can tell bills you owe from invoices you sent.</div>
+      so the assistant can tell bills you owe from invoices you sent.</div>
     <div id="view" aria-live="polite"></div>
   </section>
   <aside id="detail" hidden></aside>
@@ -208,7 +208,7 @@ function invoiceTable(rows) {
 const tabs = {
   async review() {
     const rows = await api("/api/invoices?status=needs_review");
-    return H`<div class="bar">Extracted by Claude, waiting for a person to check against the original file.</div>` + invoiceTable(rows);
+    return H`<div class="bar">Read by the assistant, waiting for a person to check against the original file.</div>` + invoiceTable(rows);
   },
   payable: () => kindView("payable", "Bills you owe (approved)."),
   async receivable() {
@@ -219,16 +219,16 @@ const tabs = {
         ${rows.map(r => H`<tr><td><button class="link" data-contact="${r.party_id}">${esc(r.party)}</button></td>
           <td style="white-space:normal">${esc(r.draft.lines.map(l => l.description).join(", "))}</td>
           <td class="num">${money(r.total_cents, r.currency)}</td><td>${esc(T(r.every))}</td>
-          <td>${r.state === "active" ? esc(r.next_date) + (r.next_date < today() ? H` <span class="flag">⚠ not drafted, ask Claude why</span>` : "") : ""}</td>
+          <td>${r.state === "active" ? esc(r.next_date) + (r.next_date < today() ? H` <span class="flag">⚠ not drafted, ask the assistant why</span>` : "") : ""}</td>
           <td>${esc(r.until)}</td><td><span class="pill">${esc(T(r.state))}</span></td>
           <td>${r.state === "ended" ? "" : H`<button class="link" data-recurring="${r.id}/${r.paused ? "resume" : "pause"}">${T(r.paused ? "Resume" : "Pause")}</button>`}</td></tr>`).join("")}
         </tbody></table></div><p class="bar">Each one becomes a draft in Review when its date comes and you open or reload this page. A person issues it.</p>`
-      : H`<div class="empty">None yet. Ask Claude, for example: "invoice Blue Fern €500 rent on the 1st of every month".</div>`);
+      : H`<div class="empty">None yet. Ask the assistant, for example: "invoice Blue Fern €500 rent on the 1st of every month".</div>`);
   },
   async all() { return invoiceTable(await api("/api/invoices")); },
   async bank() {
     const rows = await api(`/api/transactions${state.openOnly ? "" : "?all=1"}`);
-    return H`<div class="bar">Lines from your bank statements. Ask Claude to import a statement; match each line to the invoice it pays.
+    return H`<div class="bar">Lines from your bank statements. Ask the assistant to import a statement; match each line to the invoice it pays.
       <label style="flex-direction:row;align-items:center;gap:6px;font-size:14px;margin-left:auto">
       <input type="checkbox" id="open-only" ${state.openOnly ? "checked" : ""}> Unmatched only</label></div>` +
       (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Date</th><th>Account</th><th>Counterparty</th>
@@ -316,7 +316,7 @@ const tabs = {
   },
   async orders() {
     const rows = await api("/api/orders");
-    return H`<div class="bar">Quotes you send and purchase orders you place. Claude drafts them; nothing is owed until an invoice or bill.</div>` +
+    return H`<div class="bar">Quotes you send and purchase orders you place. The assistant drafts them; nothing is owed until an invoice or bill.</div>` +
       (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Number</th><th>Type</th><th>Party</th><th>Date</th>
         <th>Valid until / deliver by</th><th class="num">Total</th><th>Status</th><th class="num">Invoices / bills</th></tr></thead><tbody>
         ${rows.map(o => H`<tr class="click${o.id === state.order ? " sel" : ""}" data-order="${o.id}">
@@ -324,11 +324,11 @@ const tabs = {
           <td>${T(o.kind === "quote" ? "Quote" : "Purchase order")}</td><td>${esc(o.party)}</td><td>${esc(o.issue_date)}</td>
           <td>${esc(o.valid_until)}</td><td class="num">${money(o.total_cents, o.currency)}</td>
           <td><span class="pill ${o.status}">${T(o.status)}</span></td><td class="num">${o.invoices}</td></tr>`).join("")}</tbody></table></div>`
-      : H`<div class="empty">No quotes or purchase orders yet. Ask Claude to draft one.</div>`);
+      : H`<div class="empty">No quotes or purchase orders yet. Ask the assistant to draft one.</div>`);
   },
   async contacts() {
     const rows = await api("/api/contacts");
-    return H`<div class="bar">Customers and vendors. Claude adds them from invoices; you can add or correct them here.
+    return H`<div class="bar">Customers and vendors. The assistant adds them from invoices; you can add or correct them here.
       <button class="btn" id="new-contact" style="margin-left:auto">Add contact</button></div>` +
       (rows.length ? H`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Tax ID</th><th>Country</th>
         <th class="num">Payment terms</th><th class="num">Invoices</th></tr></thead><tbody>
@@ -346,8 +346,7 @@ const tabs = {
     const f = (name, label, type = "text", cls = "") =>
       H`<label class="${cls}">${T(label)}<input name="${name}" type="${type}" value="${esc(c[name])}"></label>`;
     return H`<div class="panel"><h2>Your company</h2>
-      <p class="bar">Claude compares each invoice's seller and buyer with these details to decide whether it is a bill you owe
-        (payable) or an invoice you sent (receivable). The tax ID is the most reliable match.</p>
+      <p class="bar">The assistant compares each invoice's seller and buyer with these details to decide whether it is a bill you owe (payable) or an invoice you sent (receivable). The tax ID is the most reliable match.</p>
       <form class="grid" id="company">
         ${f("legal_name", "Legal name", "text", "wide")}
         <label class="wide">Other names on invoices (one per line)<textarea name="other_names">${esc(c.other_names)}</textarea></label>
@@ -355,7 +354,7 @@ const tabs = {
         <label class="wide">Address<textarea name="address">${esc(c.address)}</textarea></label>
         ${f("country", "Country (2 letters, e.g. NL)")}${f("base_currency", "Main currency (e.g. EUR)")}
         ${f("email", "Email", "email", "wide")}
-        <label class="wide">Tax situation (Claude uses this to pick the rules)<input name="tax_regime"
+        <label class="wide">Tax situation (the assistant uses this to pick the rules)<input name="tax_regime"
           value="${esc(c.tax_regime)}" placeholder="e.g. GST registered, regular scheme; sells to businesses and consumers"></label>
         ${f("invoice_prefix", "Invoice number prefix ({year} = year, {fy} = financial year like 2026-27)")}
         ${f("next_invoice_no", "Next invoice number", "number")}
@@ -535,9 +534,8 @@ function rulesSection(rules, home) {
     : v && typeof v === "object" ? Object.entries(v).map(([k, x]) => `${esc(k.replace(/_/g, " "))}: ${show(x)}`).join(" · ")
     : esc(v);
   return H`<h2>Tax rules</h2>
-    <p class="bar" style="display:block">Claude works these out from your country and tax situation, re-checks them yearly
-      or when an invoice does not fit, and checks every invoice against them. They are not tax advice.</p>
-    ${home && !rules.some(r => r.country === home) ? H`<div class="flags">${T("No rules for {0} yet. Ask Claude to set up the tax rules.", esc(home))}</div>` : ""}
+    <p class="bar" style="display:block">The assistant works these out from your country and tax situation, re-checks them yearly or when an invoice does not fit, and checks every invoice against them. They are not tax advice.</p>
+    ${home && !rules.some(r => r.country === home) ? H`<div class="flags">${T("No rules for {0} yet. Ask the assistant to set up the tax rules.", esc(home))}</div>` : ""}
     ${rules.map(r => H`<details style="margin-bottom:8px"><summary style="cursor:pointer">
         <strong>${esc(r.country)}</strong> · ${esc(r.rules.tax_name)} · ${T("checked {0} by {1}", esc(r.checked_on), esc(r.updated_by))}</summary>
       <div style="font-size:13px;margin-top:6px">
