@@ -277,7 +277,11 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 ## Safety design
 
 - Claude cannot approve. The CLI has no approve command, `query` opens the database read-only,
-  and the dashboard refuses the name "claude".
+  and the dashboard refuses the name "claude". Installed as a Claude Code plugin, a hook (`hooks/guard.py`) also
+  refuses the other ways around it: posting to the dashboard's API under a person's name, calling the library from
+  Python, opening `books.db` with `sqlite3`, and `--actor`. It checks the text of each command, so it raises the bar
+  rather than locking the door, and it does not run for a copied folder or in other agents. Approvals there rest on
+  the agent following the skill's instructions.
 - Arithmetic checks (line items vs subtotal, subtotal + tax vs total, quantity x price, due before issue,
   overpaid) show as warnings on the invoice instead of blocking it, so a person decides.
 - Duplicates (same kind, party and number) are refused. The same number and total under another spelling of the

@@ -4,6 +4,22 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.5.0: a hook that keeps approvals with a person
+
+**New**
+- The plugin now has a Claude Code hook (`hooks/guard.py`). Claude could not approve with the commands it is given,
+  but it could still post to the dashboard under your name, call the library from Python, change `books.db` with
+  `sqlite3`, or use `--actor`. The hook refuses those, so approving, issuing, locking, verifying bank details and
+  payment links stay with a person, and the change log shows who really made each change.
+
+**Good to know**
+- The hook checks the text of each command. It makes going around the rules much harder, not impossible.
+- It runs only when claude-books is installed as a Claude Code plugin, not for a copied folder or in other agents.
+- It needs `python3` on the path. On Windows, if only `py` is installed, the hook cannot start and Claude Code shows
+  a hook error instead of refusing.
+- It runs in every Claude Code session while the plugin is enabled. If you work on the claude-books code itself,
+  disable the plugin for that folder.
+
 ## 0.4.3: safer e-invoice import
 
 A small security fix.
