@@ -4,6 +4,14 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.5.3: one GSTR-2B row matches one bill
+
+**Fixed**
+- GSTR-2B matching (`taxmatch`): when the same supplier bill was in the books twice (for example `BSI/1187` and
+  `BSI/01187`), one row in the supplier's filing marked both bills as matched, so the tax report counted the input
+  tax twice. A filed row now matches only the first bill; the second gets a warning that names the bill already
+  matched.
+
 ## 0.5.2: the safety hook on Windows without Git Bash
 
 **Fixed**
