@@ -4,6 +4,18 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.5.1: the safety hook on Windows
+
+**Fixed**
+- The safety hook from 0.5.0 started only with `python3`. On Windows that is often missing, or is the Microsoft
+  Store's placeholder, so the hook could not run and did not stop anything. It now tries `python3`, then `py`, then
+  `python`, and uses the first one that works.
+
+**Good to know**
+- Claude Code runs the hook in Git Bash on Windows. Without Git Bash, it cannot run there.
+- With no working Python at all, Claude Code shows "the safety hook found no working Python" on each command instead
+  of refusing. The skill needs Python anyway.
+
 ## 0.5.0: a hook that keeps approvals with a person
 
 **New**
