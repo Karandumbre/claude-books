@@ -7,8 +7,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "in=$(cat); for p in python3 py python; do err=$(printf '%s' \"$in\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" 2>&1); rc=$?; if [ $rc -eq 0 ] || [ $rc -eq 2 ]; then [ -n \"$err\" ] && printf '%s\\n' \"$err\" >&2; exit $rc; fi; done; echo \"claude-books: the safety hook found no working Python (python3, py or python)\" >&2; exit 1",
-            "timeout": 10
+            "command": "echo `# <#` >/dev/null\nin=$(cat); for p in python3 py python; do err=$(printf '%s' \"$in\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" 2>&1); rc=$?; if [ $rc -eq 0 ] || [ $rc -eq 2 ]; then [ -n \"$err\" ] && printf '%s\\n' \"$err\" >&2; exit $rc; fi; done; echo \"claude-books: the safety hook found no working Python (python3, py or python)\" >&2; exit 1\n#> > $null\n$in = [Console]::In.ReadToEnd()\nforeach ($p in 'py', 'python', 'python3') {\n  if (Get-Command $p -CommandType Application -ErrorAction SilentlyContinue) {\n    $in | & $p \"$env:CLAUDE_PLUGIN_ROOT/hooks/guard.py\"\n    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 2) { exit $LASTEXITCODE }\n  }\n}\n[Console]::Error.WriteLine('claude-books: the safety hook found no working Python (py, python or python3)')\nexit 1",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       }
