@@ -393,7 +393,7 @@ async function kindView(kind, note) {
 async function render() {
   document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === state.tab));
   try {
-    $("#view").innerHTML = await tabs[state.tab]();
+    $("#view").innerHTML = await (tabs[state.tab] || tabs.review)();  // a remembered tab may no longer exist
     state.company = await api("/api/company");
     $("#setup").hidden = state.tab === "settings" || !!state.company;
     const review = await api("/api/invoices?status=needs_review");

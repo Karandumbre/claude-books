@@ -143,6 +143,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except json.JSONDecodeError:
             return self.send(400, {"error": "invalid JSON"})
+        if not isinstance(body, dict):
+            return self.send(400, {"error": "send a JSON object"})
         path = urlparse(self.path).path
         actor = str(body.get("actor") or "").strip()
 

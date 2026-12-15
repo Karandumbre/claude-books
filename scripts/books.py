@@ -687,6 +687,8 @@ def set_status(conn, inv_id, status, actor):
     actor = to_actor(actor)
     if status not in STATUSES:
         raise ValueError(f"status: one of {', '.join(STATUSES)}")
+    if status == "approved" and actor.lower() == "claude":
+        raise ValueError("only a person can approve an invoice")
     row = get_row(conn, inv_id)
     old = row["status"]
     if row["issue_state"] == "issued" and status not in (old, "rejected"):

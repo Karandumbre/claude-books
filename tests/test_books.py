@@ -201,6 +201,12 @@ class BooksTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli(["--db", str(self.db), "approve", "1"])
 
+    def test_claude_cannot_approve_through_the_library(self):
+        inv = books.ingest(self.conn, SAMPLE)
+        with self.assertRaisesRegex(ValueError, "only a person"):
+            books.set_status(self.conn, inv["id"], "approved", " Claude ")
+        books.set_status(self.conn, inv["id"], "rejected", "claude")  # rejecting stays allowed
+
     # ----- payable / receivable detection -----
 
     def test_detects_payable_by_tax_id_despite_formatting(self):
@@ -1016,9 +1022,11 @@ class DashboardTest(unittest.TestCase):
         cls.server.server_close()
         cls.tmp.cleanup()
 
-    def req(self, path, body=None, ctype="application/json"):
+    def req(self, path, body=None, ctype="application/json", host=None):
         data = json.dumps(body).encode() if body is not None else None
         r = urllib.request.Request(self.base + path, data=data, headers={"Content-Type": ctype} if data else {})
+        if host:
+            r.add_header("Host", host)
         try:
             with urllib.request.urlopen(r) as resp:
                 return resp.status, resp.read()
@@ -1064,6 +1072,10 @@ class DashboardTest(unittest.TestCase):
             conn.execute("UPDATE invoices SET due_date = '2026-01-01' WHERE id = ?", (draft["id"],))
         code, body = self.req(path, {"to": "a@b.c", "actor": "Priya"})
         self.assertEqual((code, json.loads(body)["reminder"]["last_sent"]["to"]), (200, "a@b.c"))
+
+    def test_other_host_names_and_non_objects_are_refused(self):
+        self.assertEqual(self.req("/api/summary", host="evil.example:8787")[0], 403)  # DNS rebinding
+        self.assertEqual(self.req("/api/company", []), (400, b'{"error": "send a JSON object"}'))
 
     def test_approve_needs_a_real_name_and_json(self):
         path = f"/api/invoices/{self.inv['id']}/status"
