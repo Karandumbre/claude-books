@@ -17,6 +17,8 @@ Every change is logged with who made it, Claude or a named person.
 
 No server to host, no account, no dependencies: Python 3.10+ and one `.db` file.
 
+Website, with screenshots of every part: https://claude-books-bjg.pages.dev
+
 ## Install
 
 In Claude Code (2.1.275 or later), type:
