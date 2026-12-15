@@ -1,7 +1,10 @@
 """The PreToolUse hook in hooks/guard.py: run as Claude Code runs it, JSON in, exit code 2 to refuse."""
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -56,6 +59,35 @@ class GuardTest(unittest.TestCase):
         hooks = json.loads((GUARD.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]
         self.assertIn("Bash", hooks["matcher"].split("|"))
         self.assertIn("hooks/guard.py", hooks["hooks"][0]["command"])
+
+    def test_command_finds_a_python(self):
+        """Claude Code runs the command in bash (Git Bash on Windows). Windows may have only py, with a python3 that is
+        the Microsoft Store's stub: it exists, prints a message and fails."""
+        git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
+        bash = str(git_bash) if os.name == "nt" and git_bash.exists() else shutil.which("bash")
+        if not bash:
+            self.skipTest("no bash")
+        command = json.loads((GUARD.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        stub = '#!/bin/sh\necho "Python was not found; run without arguments to install from the Microsoft Store" >&2\nexit 9009\n'
+        shim = f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n'
+        bad = {"tool_name": "Bash", "tool_input": {"command": "sqlite3 books/books.db \"UPDATE invoices SET status = 'approved'\""}}
+        ok = {"tool_name": "Bash", "tool_input": {"command": "ls"}}
+        for case, py, want_bad, want_ok in (("normal", None, 2, 0), ("only py", shim, 2, 0), ("no python", stub, 1, 1)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                path = os.environ["PATH"]
+                if py:  # these shadow the real ones on PATH
+                    for name, text in (("python3", stub), ("python", stub), ("py", py)):
+                        (Path(tmp) / name).write_text(text, encoding="utf-8", newline="\n")
+                        (Path(tmp) / name).chmod(0o755)
+                    path = tmp + os.pathsep + path
+                env = {**os.environ, "PATH": path, "CLAUDE_PLUGIN_ROOT": str(GUARD.parent.parent)}
+                run = lambda call: subprocess.run([bash, "-c", command], input=json.dumps(call), env=env,
+                                                  capture_output=True, text=True)
+                r = run(bad)
+                self.assertEqual(r.returncode, want_bad, r.stderr)
+                self.assertNotIn("Microsoft Store", r.stderr)  # only the message of the Python that ran
+                self.assertIn("Only a person" if want_bad == 2 else "no working Python", r.stderr)
+                self.assertEqual(run(ok).returncode, want_ok)
 
 
 if __name__ == "__main__":

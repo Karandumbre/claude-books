@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"",
+            "command": "in=$(cat); for p in python3 py python; do err=$(printf '%s' \"$in\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" 2>&1); rc=$?; if [ $rc -eq 0 ] || [ $rc -eq 2 ]; then [ -n \"$err\" ] && printf '%s\\n' \"$err\" >&2; exit $rc; fi; done; echo \"claude-books: the safety hook found no working Python (python3, py or python)\" >&2; exit 1",
             "timeout": 10
           }
         ]
