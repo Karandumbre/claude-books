@@ -2561,8 +2561,8 @@ def match_filings(conn, data, start, end, source, actor="claude"):
         """SELECT v.id, v.number, v.party, v.issue_date, v.subtotal_cents, v.tax_cents, v.total_cents, p.tax_id
            FROM invoice_view v JOIN parties p ON p.id = v.party_id
            WHERE v.kind = 'payable' AND v.status = 'approved' AND v.tax_cents <> 0
-             AND v.doc_type <> 'credit_note'""").fetchall()  # shortcut: supplier credit notes (2B CDNR) not matched yet
-    found, out = set(), {"matched": [], "differs": [], "not_filed": [], "not_in_books": []}
+             AND v.doc_type <> 'credit_note' ORDER BY v.id""").fetchall()  # shortcut: supplier credit notes (2B CDNR) not matched yet
+    found, out = {}, {"matched": [], "differs": [], "not_filed": [], "not_in_books": []}
     with conn:
         for b in bills:
             key = (norm_tax_id(b["tax_id"]), invoice_key(b["number"]))
@@ -2572,8 +2572,11 @@ def match_filings(conn, data, start, end, source, actor="claude"):
                 continue  # an older or later bill: another period's filing covers it
             bill = {"invoice_id": b["id"], "number": b["number"], "party": b["party"], "issue_date": b["issue_date"],
                     "tax_cents": b["tax_cents"], "total_cents": b["total_cents"]}
-            if f:
-                found.add(key)
+            if f and key in found:  # one filed row backs one bill: the same bill entered twice gets no second pass
+                result, detail = "warn", f"{f['number']} in the filing is already matched to bill id {found[key]}"
+                out["differs"].append({**bill, "filed": f, "differences": [detail]})
+            elif f:
+                found[key] = b["id"]
                 diffs = [f"{k} {fmt(f[k + '_cents'], base)} filed, {fmt(b[k + '_cents'] if k != 'taxable' else b['subtotal_cents'], base)} on the bill"
                          for k in ("taxable", "tax", "total") if f[k + "_cents"] is not None
                          and abs(f[k + "_cents"] - (b["subtotal_cents"] if k == "taxable" else b[k + "_cents"])) > units(base)]

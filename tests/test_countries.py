@@ -328,6 +328,18 @@ class IndiaTest(CountryTest):
         with self.assertRaisesRegex(ValueError, r"invoices\[3\]: BSI/2026/1187 from 29AACCB5678L1Z2 is listed twice"):
             books.match_filings(self.conn, filing + [{**filing[0], "number": "BSI/2026/1187"}], "2026-11-01", "2026-11-30", "GSTR-2B")
 
+    def test_gstr_2b_row_backs_one_bill_only(self):
+        _, _, b1, _ = self.gst_month()
+        again = self.bill(self.KARNATAKA, "BSI/2026/01187", "60000.00", "10800.00", tax_split="IGST 100")  # same bill twice
+        books.set_status(self.conn, again["id"], "approved", "Karan")
+        filing = [{"supplier_tax_id": "29AACCB5678L1Z2", "number": "BSI/2026/1187", "taxable": "60000", "tax": "10800",
+                   "total": "70800"}]
+        r = books.match_filings(self.conn, filing, "2026-11-01", "2026-11-30", "GSTR-2B")
+        self.assertEqual([b["invoice_id"] for b in r["matched"]], [b1["id"]])
+        self.assertEqual([b["invoice_id"] for b in r["differs"]], [again["id"]])
+        self.assertEqual(r["not_in_books"], [])
+        self.assertIn(f"already matched to bill id {b1['id']}", books.get_row(self.conn, again["id"])["flags"])
+
     def test_e_invoice_irn_and_e_way_bill_print(self):
         local, _, b1, _ = self.gst_month()
         data = books.show_invoice(self.conn, local["id"])
