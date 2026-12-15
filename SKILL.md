@@ -423,6 +423,9 @@ Read `reference/ledger.md` before drafting journal entries, adding accounts or r
 
 - Do not approve or reject invoices. There is no command for it on purpose: that is the bookkeeper's job.
 - Do not write to the database with your own SQL. Use `books.py` commands so every change is logged.
+- Do not call the dashboard's API, import `books.py` or `dashboard.py` from your own Python, or pass `--actor`.
+  Every change you make is logged as yours. In Claude Code the plugin's hook refuses these, and that is not
+  something to work around: tell the user what is needed and let them do it in the dashboard.
 - Do not record a payment unless the user tells you it was paid (amount and date, or "paid in full today").
   Do not match or ignore bank lines unless the user tells you to; suggest, and let them confirm.
 - Do not register e-invoices or generate e-way bills yourself, and never type portal credentials.

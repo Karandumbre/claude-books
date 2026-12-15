@@ -32,6 +32,10 @@ python3 scripts/dashboard.py --db /tmp/books.db
 
 Then open http://127.0.0.1:8787.
 
+If you have the bookkeeping plugin installed, its hook (`hooks/guard.py`) also runs while you work on this code, and
+refuses edits such as tests that import `books` and call `set_status`. Disable the plugin for this folder in the
+`/plugin` menu while you work on it.
+
 ## Where things are
 
 | File | What it is |
