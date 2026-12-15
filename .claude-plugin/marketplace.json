@@ -1,0 +1,22 @@
+{
+  "name": "karandumbre",
+  "description": "Bookkeeping for small businesses: Claude enters invoices, bills and bank statements, a person approves them.",
+  "owner": {
+    "name": "Karan Dumbre"
+  },
+  "plugins": [
+    {
+      "name": "bookkeeping",
+      "source": "./",
+      "description": "Payables and receivables in a local SQLite file, with a dashboard where a bookkeeper reviews and approves what Claude entered.",
+      "license": "MIT",
+      "keywords": [
+        "bookkeeping",
+        "invoices",
+        "accounting",
+        "vat",
+        "small-business"
+      ]
+    }
+  ]
+}

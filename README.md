@@ -19,11 +19,20 @@ No server to host, no account, no dependencies: Python 3.10+ and one `.db` file.
 
 ## Install
 
+In Claude Code (2.1.275 or later), type:
+
+```text
+/plugin install bookkeeping --marketplace Karandumbre/claude-books
+```
+
+Or copy it into your skills folder, which also works in the Claude desktop app:
+
 ```bash
 git clone https://github.com/Karandumbre/claude-books.git ~/.claude/skills/claude-books
 ```
 
-Claude Code and the Claude desktop app pick it up automatically. It needs a local file system, so it
+Claude picks it up automatically. Your books are kept in your project folder, never inside the plugin, so
+updating or removing the plugin does not touch them. It needs a local file system, so it
 does not work in the claude.ai web chat, where files do not persist between conversations.
 
 On Windows, type `py` where the commands below say `python3`.
@@ -41,7 +50,7 @@ bill you owe (payable) or an invoice you sent (receivable). If neither side matc
 Claude creates `books/books.db` (or the path in `$BOOKS_DB`), copies the file into `books/invoices/`,
 adds the vendor or customer to your contacts, and saves the invoice as **needs review**.
 
-Then open the dashboard (or ask Claude to start it):
+Then ask Claude to open the dashboard, or start it yourself (this path is for the copied skills folder):
 
 ```bash
 python3 ~/.claude/skills/claude-books/scripts/dashboard.py --db books/books.db
