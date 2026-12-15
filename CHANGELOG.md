@@ -4,6 +4,19 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.4.3: safer e-invoice import
+
+A small security fix.
+
+**Fixed**
+- An e-invoice (UBL XML) saved as UTF-16 could hide a DOCTYPE from the import's safety check and define its own text
+  that the import then filled into fields such as the invoice number. E-invoice imports now accept only UTF-8, which
+  Peppol requires anyway, and the check covers the whole file.
+
+**Good to know**
+- An e-invoice in another encoding is now refused with "save it as UTF-8". Peppol files are always UTF-8.
+- No change to how your books are stored, so updating is safe both ways.
+
 ## 0.4.2: tax report and GSTR-2B fixes, safer dashboard
 
 A small fix release.

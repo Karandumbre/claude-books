@@ -1790,8 +1790,16 @@ def peppol_invoice(conn, inv_id, buyer_reference=None, delivery_date=None, zero_
 
 def parse_ubl(data, file_name):
     """Turn a UBL invoice (Peppol BIS 3.0 and most other UBL 2.1) into ingest JSON. No model needed."""
-    if len(data) > 5_000_000 or b"<!DOCTYPE" in data[:2000] or b"<!ENTITY" in data:
+    if len(data) > 5_000_000 or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise ValueError("not a UBL invoice file (too large, or has a DOCTYPE)")
+    # The byte search above only works on UTF-8: in UTF-16 a zero byte sits between the letters of <!DOCTYPE.
+    # Peppol requires UTF-8 anyway.
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("not a UBL invoice file: save it as UTF-8")
+    if b"\0" in data:
+        raise ValueError("not a UBL invoice file: save it as UTF-8 (this looks like UTF-16)")
     try:
         root = ET.fromstring(data)
     except ET.ParseError as e:

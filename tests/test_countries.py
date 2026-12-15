@@ -143,6 +143,10 @@ class PeppolTest(CountryTest):
             books.save_contact(self.conn, inv["party_id"], {"peppol_id": "acme"}, "Karan")
         with self.assertRaisesRegex(ValueError, "DOCTYPE"):
             books.parse_ubl(b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x/>', "x.xml")
+        evil = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>'
+        for enc in ("utf-16", "utf-16-le", "utf-32"):  # the zero bytes hid <!DOCTYPE from the byte search
+            with self.assertRaisesRegex(ValueError, "UTF-8"):
+                books.parse_ubl(evil.encode(enc), "x.xml")
         with self.assertRaisesRegex(ValueError, "credit note"):
             books.parse_ubl(b'<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"/>', "c.xml")
 
