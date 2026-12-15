@@ -6,6 +6,8 @@
 Listens on 127.0.0.1 only. There is no login, so do not expose it to a network as is.
 """
 import argparse
+import base64
+import hashlib
 import json
 import mimetypes
 import re
@@ -22,6 +24,13 @@ import transfer
 PAGE = Path(__file__).with_name("dashboard.html")
 # Invoice files come from outside. Only these open in the browser; HTML, XML and SVG can run scripts with the
 # dashboard's access, so anything else is downloaded.
+# Content-Security-Policy: the browser runs only the dashboard's own script, found by its hash, so text from an
+# invoice that slipped past esc() still cannot run. Print pages have no script at all.
+# Hashed as bytes, as served: a Windows checkout may have other line endings than this one.
+_script = re.search(rb'<script type="module">(.*?)</script>', PAGE.read_bytes(), re.S)[1]
+PAGE_CSP = ("default-src 'self'; script-src 'sha256-" + base64.b64encode(hashlib.sha256(_script).digest()).decode()
+            + "'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+PRINT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
 INLINE_TYPES = ("application/pdf", "text/plain", "image/png", "image/jpeg", "image/gif", "image/webp", "image/heic",
                 "image/tiff")
 
@@ -32,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, code, body, ctype="application/json; charset=utf-8", download=False):
+    def send(self, code, body, ctype="application/json; charset=utf-8", download=False, csp=None):
         if not isinstance(body, bytes):
             body = json.dumps(body, default=str).encode()
         self.send_response(code)
@@ -42,6 +51,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")  # a script renamed to .txt stays text
         if download:
             self.send_header("Content-Disposition", "attachment")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
         self.end_headers()
         self.wfile.write(body)
 
@@ -71,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
         def route(conn):
             if path == "/":
                 books.run_recurring(conn, "schedule")  # opening the dashboard makes the drafts that are due
-                return self.send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+                return self.send(200, PAGE.read_bytes(), "text/html; charset=utf-8", csp=PAGE_CSP)
             if path == "/api/invoices":
                 return self.send(200, books.list_invoices(conn, q.get("status"), q.get("kind"), q.get("open") == "1"))
             if m := re.fullmatch(r"/api/invoices/(\d+)", path):
@@ -98,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/orders/(\d+)", path):
                 return self.send(200, books.get_order(conn, int(m[1])))
             if m := re.fullmatch(r"/orders/(\d+)/print", path):
-                return self.send(200, books.render_order(conn, int(m[1])).encode(), "text/html; charset=utf-8")
+                return self.send(200, books.render_order(conn, int(m[1])).encode(), "text/html; charset=utf-8", csp=PRINT_CSP)
             if path == "/api/transactions":
                 return self.send(200, books.list_txns(conn, q.get("all") != "1"))
             if m := re.fullmatch(r"/api/transactions/(\d+)", path):
@@ -116,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/reports/trial":
                 return self.send(200, books.trial_balance(conn, q.get("to")))
             if m := re.fullmatch(r"/invoices/(\d+)/print", path):
-                return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8")
+                return self.send(200, books.render_invoice(conn, int(m[1])).encode(), "text/html; charset=utf-8", csp=PRINT_CSP)
             if path == "/languages.json":
                 return self.send(200, {k: {"name": v["name"], "dir": v.get("dir"), "words": v["dashboard"]} for k, v in books.LANGUAGES.items()})
             if path == "/export.zip":

@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -1072,6 +1073,14 @@ class DashboardTest(unittest.TestCase):
             conn.execute("UPDATE invoices SET due_date = '2026-01-01' WHERE id = ?", (draft["id"],))
         code, body = self.req(path, {"to": "a@b.c", "actor": "Priya"})
         self.assertEqual((code, json.loads(body)["reminder"]["last_sent"]["to"]), (200, "a@b.c"))
+
+    def test_only_the_dashboards_own_script_may_run(self):
+        # text from an invoice that slipped past esc() still cannot run script
+        with urllib.request.urlopen(self.base + "/") as r:
+            page, csp = r.read(), r.headers["Content-Security-Policy"]
+        script = re.search(rb'<script type="module">(.*?)</script>', page, re.S)[1]
+        self.assertIn("script-src 'sha256-%s'" % base64.b64encode(hashlib.sha256(script).digest()).decode(), csp)
+        self.assertNotIn("unsafe-inline", csp.split("script-src")[1].split(";")[0])
 
     def test_other_host_names_and_non_objects_are_refused(self):
         self.assertEqual(self.req("/api/summary", host="evil.example:8787")[0], 403)  # DNS rebinding

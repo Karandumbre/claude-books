@@ -2383,7 +2383,8 @@ def tax_report(conn, start, end):
                                         else [("tax", rate or 0)]):
                     it["parts"][name] = it["parts"].get(name, 0) + sg * int(
                         (Decimal(amount) * Decimal(str(part_rate)) / 100).quantize(Decimal(1), ROUND_HALF_UP))
-    pending = conn.execute("""SELECT COUNT(*) FROM invoices WHERE status = 'needs_review'
+    # drafts are left out: issuing one gives it that day's date, so it never belongs to an earlier period
+    pending = conn.execute("""SELECT COUNT(*) FROM invoices WHERE status = 'needs_review' AND issue_state IS NULL
                               AND issue_date BETWEEN ? AND ?""", (start, end)).fetchone()[0]
     notes = []
     if pending:
@@ -2539,6 +2540,9 @@ def match_filings(conn, data, start, end, source, actor="claude"):
             tid, num = norm_tax_id(r.get("supplier_tax_id")), invoice_key(r.get("number"))
             if not tid or not num:
                 raise ValueError(f"{f}: supplier_tax_id and number are required")
+            if (tid, num) in filed:
+                raise ValueError(f"{f}: {r.get('number')} from {tid} is listed twice; keep the row that is current "
+                                 "(an amendment replaces the original)")
             filed[(tid, num)] = {"supplier_tax_id": tid, "number": r.get("number"), "date": to_date(r.get("date"), f"{f}.date"),
                                  **{k + "_cents": to_cents(r.get(k), f"{f}.{k}", base) for k in ("taxable", "tax", "total")}}
         except ValueError as e:

@@ -283,7 +283,10 @@ class IndiaTest(CountryTest):
         return local, interstate, b1, b2
 
     def test_gst_return_data(self):
-        self.gst_month()
+        local, _, _, _ = self.gst_month()
+        # a draft not issued yet gets its own date when issued, so it is not missing from this period
+        books.create_draft(self.conn, {"customer": {"id": local["party_id"]}, "issue_date": "2026-11-28",
+                                       "lines": [{"description": "Pipes", "unit_price": "10", "tax_rate": "18"}]})
         r = books.tax_report(self.conn, "2026-11-01", "2026-11-30")
         self.assertEqual(r["notes"], [])  # PH-0042 has no lines, but 180 on 1000 fits only 18%
         t = {(x["kind"], x["rate"]): (x["taxable_cents"], x["parts"]) for x in r["totals"]}
@@ -318,6 +321,8 @@ class IndiaTest(CountryTest):
         self.assertIn("tax 10000.00 filed, 10800.00 on the bill", r["differs"][0]["differences"][0])
         checks = books.get_invoice(self.conn, b1["id"])["checks"]
         self.assertEqual([c["result"] for c in checks if c["rule"] == "GSTR-2B"], ["warn"])  # replaced, not added
+        with self.assertRaisesRegex(ValueError, r"invoices\[3\]: BSI/2026/1187 from 29AACCB5678L1Z2 is listed twice"):
+            books.match_filings(self.conn, filing + [{**filing[0], "number": "BSI/2026/1187"}], "2026-11-01", "2026-11-30", "GSTR-2B")
 
     def test_e_invoice_irn_and_e_way_bill_print(self):
         local, _, b1, _ = self.gst_month()
