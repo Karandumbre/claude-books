@@ -961,6 +961,37 @@ class ReceiptTest(unittest.TestCase):
             books.ingest(self.conn, {**SAMPLE, "number": ""})  # invoices still need their number
 
 
+class MailboxTest(unittest.TestCase):
+    setUp, tearDown = BooksTest.setUp, BooksTest.tearDown
+
+    def test_preview_sorts_emailed_invoices_and_saves_nothing(self):
+        mail = lambda n: f"karan@example.com:msg{n}:invoice.pdf"
+        books.ingest(self.conn, {**SAMPLE, "source_email": mail(1)})
+        ours = {"name": COMPANY["legal_name"], "tax_id": COMPANY["tax_id"]}
+        sale = {**SAMPLE, "number": "S-1", "seller": ours, "buyer": {"name": "Client Ltd"}, "source_email": mail(4)}
+        items = [{**SAMPLE, "source_email": mail(1)},                    # read before from the same email
+                 {**SAMPLE, "source_email": mail(2)},                    # same bill, sent again in another email
+                 {**SAMPLE, "number": "NEW-1", "source_email": mail(3)},  # a new bill
+                 sale,                                                   # an invoice we sent
+                 {**SAMPLE, "number": "X", "buyer": {"name": "Someone Else"}, "source_email": mail(5)}]
+        out = books.mailbox_preview(self.conn, items)
+        self.assertEqual([e["state"] for e in out["invoices"]], ["already entered from this email", "already in the books",
+                                                                 "new", "new", "needs a look"])
+        self.assertEqual([e.get("kind") for e in out["invoices"]][2:4], ["payable", "receivable"])
+        self.assertEqual(out["summary"]["new payable"], 1)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM invoices").fetchone()[0], 1)  # nothing saved
+        with self.assertRaisesRegex(ValueError, "this email was entered already"):
+            books.ingest(self.conn, {**SAMPLE, "number": "OTHER", "source_email": mail(1)})
+
+    def test_last_check_is_remembered(self):
+        self.assertIsNone(books.mailbox_last(self.conn))
+        books.mailbox_done(self.conn, "2026-12-15", "karan@example.com", "claude", 3)
+        last = books.mailbox_last(self.conn)
+        self.assertEqual((last["through"], last["account"], last["entered"]), ("2026-12-15", "karan@example.com", 3))
+        with self.assertRaisesRegex(ValueError, "through and account"):
+            books.mailbox_done(self.conn, "2026-12-16", "", "claude")
+
+
 class MigrationTest(unittest.TestCase):
     def test_parallel_connects_do_not_collide(self):  # the dashboard serves requests on threads
         with tempfile.TemporaryDirectory() as tmp:

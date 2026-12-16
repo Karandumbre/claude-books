@@ -77,6 +77,7 @@ ORDER_STATUSES = ("open", "sent", "accepted", "declined", "closed")
 PO_RULE = "purchase order"  # the check a bill gets from matching its purchase order; tax checks leave it alone
 DUP_RULE = "possible duplicate"  # the check an invoice gets when it looks like one already in the books
 EVERY_MONTHS = {"month": 1, "quarter": 3, "year": 12}  # recurring invoices; "week" is counted in days
+MAILBOX_CHECKED = "mailbox checked"  # log entry; mailbox_last() reads the last one back
 REMINDER_SENT = "reminder sent"  # log entry; reminder() reads the last one back
 FILING_MATCHED = "supplier filing matched"  # log entry naming the filing; write_checks reads it back
 DOC_TITLES = {"invoice": "Invoice", "credit_note": "Credit note", "debit_note": "Debit note"}
@@ -109,7 +110,7 @@ NEW_COLUMNS = {
                  ("reverse_charge", "INTEGER NOT NULL DEFAULT 0 CHECK (reverse_charge IN (0, 1))"), ("e_invoice", "TEXT"),
                  ("doc_type", "TEXT NOT NULL DEFAULT 'invoice' CHECK (doc_type IN ('invoice', 'credit_note', 'debit_note'))"),
                  ("original_id", "INTEGER REFERENCES invoices(id)"), ("order_id", "INTEGER REFERENCES orders(id)"),
-                 ("payment_url", "TEXT")],
+                 ("payment_url", "TEXT"), ("source_email", "TEXT")],
     "bank_accounts": [("upi_id", "TEXT")],
     "company": [("tax_regime", "TEXT"), ("invoice_prefix", "TEXT NOT NULL DEFAULT 'INV-{year}-'"),
                 ("next_invoice_no", "INTEGER NOT NULL DEFAULT 1"), ("peppol_id", "TEXT"),
@@ -529,6 +530,7 @@ def ingest(conn, data, actor="claude"):
     if subtotal is None:
         subtotal = sum(l[3] for l in lines) if lines else total - tax
     source = Path(str(data["source_file"])).name if data.get("source_file") else None
+    email = str(data.get("source_email") or "").strip()[:300] or None
     notes = str(data.get("notes") or "").strip() or None
 
     with conn:
@@ -542,12 +544,14 @@ def ingest(conn, data, actor="claude"):
             (kind, pid, original_number)).fetchone() if original_number else None
         if original_number and not original:  # stored unlinked; the bookkeeper links or rejects it in review
             tax_checks.append(("original invoice", "warn", f"{original_number} is not in the books", None))
+        if email and (seen := conn.execute("SELECT id, number FROM invoices WHERE source_email = ?", (email,)).fetchone()):
+            raise ValueError(f"duplicate: this email was entered already as {seen['number']} (invoice id {seen['id']})")
         cur = conn.execute(
             """INSERT INTO invoices(kind, party_id, number, issue_date, due_date, currency,
-                 subtotal_cents, tax_cents, total_cents, source_file, notes, side_check, account_code,
+                 subtotal_cents, tax_cents, total_cents, source_file, source_email, notes, side_check, account_code,
                  place_of_supply, tax_split, reverse_charge, doc_type, original_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, notes, side_check,
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (kind, pid, number, issue_date, due_date, currency, subtotal, tax, total, source, email, notes, side_check,
              account, place, json.dumps(split) if split else None, reverse, doc_type, original and original[0]))
         inv_id = cur.lastrowid
         conn.executemany(
@@ -2707,6 +2711,67 @@ def run_recurring(conn, actor="claude"):
     return {"drafts": [get_row(conn, i) for i in made], "errors": errors}
 
 
+# ---------- bills from the mailbox ----------
+
+def mailbox_preview(conn, items):
+    """Sort invoices read from emails before any is saved: new (payable or receivable, with its flags), already in the
+    books (from the same email, or the same invoice entered another way), or needs a look (what ingest would refuse).
+    Each item is ingest JSON plus "source_email". Nothing is saved: they are tried on a copy of the books."""
+    if not isinstance(items, list):
+        raise ValueError("expected a JSON list of invoices read from emails")
+    copy = sqlite3.connect(":memory:")
+    copy.row_factory = sqlite3.Row
+    conn.backup(copy)
+    copy.execute("PRAGMA foreign_keys = ON")
+    out = []
+    try:
+        for n, data in enumerate(items, 1):
+            email = str((data or {}).get("source_email") or "").strip() if isinstance(data, dict) else ""
+            entry = {"item": n, "source_email": email or None,
+                     **{k: data.get(k) for k in ("number", "issue_date", "total", "currency", "source_file")}} \
+                if isinstance(data, dict) else {"item": n}
+            known = email and conn.execute("""SELECT i.id, i.number, i.kind, p.name AS party, i.status FROM invoices i
+                                              JOIN parties p ON p.id = i.party_id WHERE i.source_email = ?""",
+                                           (email,)).fetchone()
+            if known:
+                out.append({**entry, "state": "already entered from this email", "invoice": dict(known)})
+                continue
+            try:
+                row = ingest(copy, data, "claude")
+            except ValueError as e:
+                text = str(e)
+                state = "already in the books" if text.startswith("duplicate") else "needs a look"
+                out.append({**entry, "state": state, "problem": text})
+                continue
+            out.append({**entry, "state": "new", "kind": row["kind"], "party": row["party"], "doc_type": row["doc_type"],
+                        "total_cents": row["total_cents"], "flags": row["flags"]})
+    finally:
+        copy.close()
+    counts = {}
+    for e in out:
+        key = f"new {e['kind']}" if e["state"] == "new" else e["state"]
+        counts[key] = counts.get(key, 0) + 1
+    return {"summary": counts, "invoices": out, "last_check": mailbox_last(conn)}
+
+
+def mailbox_last(conn):
+    """When the mailbox was last checked for bills, and up to which date, or None."""
+    row = conn.execute("SELECT actor, detail, at FROM audit_log WHERE action = ? ORDER BY id DESC LIMIT 1",
+                       (MAILBOX_CHECKED,)).fetchone()
+    return {**json.loads(row["detail"]), "checked_at": row["at"], "by": row["actor"]} if row else None
+
+
+def mailbox_done(conn, through, account, actor, entered=0):
+    """Remember that the mailbox was read up to a date, so the next check starts there."""
+    actor, through = to_actor(actor), to_date(through, "through")
+    account = str(account or "").strip()
+    if not through or not account:
+        raise ValueError("through and account: the newest email date read (YYYY-MM-DD) and the mailbox address")
+    with conn:
+        log(conn, actor, None, MAILBOX_CHECKED, {"through": through, "account": account, "entered": int(entered or 0)})
+    return mailbox_last(conn)
+
+
 # ---------- payment reminders ----------
 
 def reminder(conn, row):
@@ -3077,6 +3142,12 @@ def main(argv=None):
     p = sub.add_parser("recurring", help="invoices to draft again every week, month, quarter or year")
     p.add_argument("action", nargs="?", default="list", choices=["list", "add", "run", "pause", "resume"])
     p.add_argument("arg", nargs="?", help="add: JSON file, or -; pause and resume: id")
+    p = sub.add_parser("mailbox", help="bills found in the user's mailbox: preview before saving, and the last check")
+    p.add_argument("action", choices=["preview", "last", "done"])
+    p.add_argument("file", nargs="?", help="preview: JSON list of invoices read from emails, or -")
+    p.add_argument("--through", help="done: date of the newest email read (YYYY-MM-DD)")
+    p.add_argument("--account", help="done: the mailbox address that was read")
+    p.add_argument("--entered", type=int, default=0, help="done: how many invoices were saved")
     sub.add_parser("reminders", help="overdue customer invoices with a reminder email to send yourself")
     p = sub.add_parser("reminded"); p.add_argument("id", type=int); p.add_argument("--to", required=True)
     p = sub.add_parser("order", help="create a quote or purchase order"); p.add_argument("file", help="JSON, or -")
@@ -3173,6 +3244,13 @@ def main(argv=None):
                     out = list_recurring(conn)
                 else:
                     out = pause_recurring(conn, int(a.arg), a.action == "pause", a.actor)
+            elif a.cmd == "mailbox":
+                if a.action == "preview":
+                    out = mailbox_preview(conn, json.loads(read_input(a.file or "-")))
+                elif a.action == "last":
+                    out = mailbox_last(conn)
+                else:
+                    out = mailbox_done(conn, a.through, a.account, a.actor, a.entered)
             elif a.cmd == "reminders":
                 out = list_reminders(conn)
             elif a.cmd == "reminded":

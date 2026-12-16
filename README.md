@@ -142,6 +142,14 @@ with no invoice number or buyer needed. Paid in cash, it is recorded as paid fro
 card, it is paid when the bank statement line is matched. The same slip uploaded twice is caught as a duplicate.
 Receipts go through the same review and approval as bills.
 
+## Bills from your email
+
+If your agent has your mailbox connected (Gmail, Outlook), ask it to "check my email for bills". It finds emails with
+invoice or receipt attachments since the last check and reads them, then shows you a summary before saving anything:
+new bills to pay, new invoices you sent, ones already in your books, and ones it could not read. You choose which to
+add; they go to Review like any upload. It only reads your mailbox: it never deletes, moves or replies to an email.
+The same email or the same invoice is never entered twice.
+
 ## Sending invoices
 
 Ask Claude ("invoice Blue Fern for 10 hours of consulting at €95") or click **New invoice** under Receivables.
@@ -271,6 +279,7 @@ python3 scripts/books.py --db books/books.db pay 1 --amount 500 --date 2026-12-0
 python3 scripts/books.py --db books/books.db summary
 python3 scripts/books.py --db books/books.db statement 1 statement.json
 python3 scripts/books.py --db books/books.db txns
+python3 scripts/books.py --db books/books.db mailbox last
 python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
 ```
 

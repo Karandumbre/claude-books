@@ -206,6 +206,36 @@ the vendor using contact details they already had, not ones printed on this invo
 They do not block saving. Re-read the invoice: if you misread a number, fix it with `books.py update`;
 if the invoice itself is wrong, leave it and tell the user, so the bookkeeper sees it.
 
+## Bills from the user's mailbox
+
+When the user asks you to check their email for bills, invoices or receipts:
+
+1. Look for an email tool among your tools (a Gmail or Outlook connector, or another mail tool). If there is none,
+   tell the user they can connect their mailbox in their agent's connector settings, and stop there.
+2. Run `books.py mailbox last` to see when the mailbox was last checked. Search from that date (`through`); if it was
+   never checked, ask the user how far back to go (suggest the start of the current month).
+3. Search for messages with a PDF or image attachment that look like an invoice, bill, receipt or credit note: words
+   such as invoice, factuur, Rechnung, facture, bill, receipt, payment due, in the subject or body. Skip newsletters,
+   order confirmations without an amount due, and statements. Only read: never delete, move, label, mark as read or
+   reply to an email here.
+4. Download each candidate attachment into the `invoices/` folder (prefix the name with the date, for example
+   `2026-12-03-acme-INV-1042.pdf`) and read it as in "Adding an invoice the user uploads". Give each one a
+   `source_email` of `ACCOUNT:MESSAGE_ID:FILE_NAME`, using the mailbox address and the message id the tool returned.
+5. Put all of them in one JSON list and run `books.py mailbox preview LIST.json`. It saves nothing. It sorts them into:
+   new payables (bills to pay), new receivables (invoices the company sent, for example copied to its own mailbox),
+   already in the books (entered before from this email, or the same invoice entered another way), and needs a look
+   (what ingest would refuse, with the reason).
+6. Show the user that summary before saving anything: for each new one the party, number, date, total and any flags,
+   grouped as payables and receivables; then the ones already in the books (with their invoice id), and the ones that
+   need a look and why. Mention any "BANK DETAILS CHANGED" flag plainly.
+7. Ask which to add. Ingest only the ones they agree to (`books.py ingest`, the same JSON). They go to the Review tab,
+   where a person approves them; adding them is not approving them.
+8. Run `books.py mailbox done --through DATE --account ADDRESS --entered N`, with the date of the newest email you
+   read, so the next check starts there. Do this even if the user added none.
+
+An email holding the same invoice twice (as PDF and as UBL XML) is one invoice: use the XML with `ublimport` if
+there is one, and skip the PDF. Do not open links in emails to fetch invoices from a portal; tell the user instead.
+
 ## Receipts and cash expenses
 
 Most small spending has a receipt or till slip, not an invoice: fuel, a taxi, office tea, a cash purchase.
@@ -525,4 +555,5 @@ includes approved invoices only.
 ## Privacy
 
 Invoice contents are sent to the model when you read them. If the user's invoices hold data they
-are not allowed to share with an AI provider, say so before reading them.
+are not allowed to share with an AI provider, say so before reading them. The same goes for emails you read when
+checking the mailbox for bills: open only the ones that look like bills, not the whole inbox.

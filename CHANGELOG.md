@@ -4,6 +4,22 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.6.0: bills from your email
+
+**New**
+- Ask the agent to "check my email for bills". With a Gmail or Outlook connector, it finds emails with invoice or
+  receipt attachments since the last check and reads them. Before saving anything, it shows a summary: new bills to
+  pay, new invoices you sent, ones already in your books (from the same email, or the same invoice entered another
+  way), and ones it could not read, with the reason. You choose which to add; they go to Review like any upload.
+- It only reads the mailbox: it never deletes, moves, labels or replies to an email.
+- New command `books.py mailbox`: `preview` sorts invoices read from emails without saving them, `last` shows when
+  the mailbox was last checked, and `done` remembers up to which date it was read.
+- An invoice now remembers which email attachment it came from, and the same attachment is refused a second time.
+
+**Good to know**
+- Your books get one new column the first time this version opens them. Older versions ignore it, so going back is
+  safe.
+
 ## 0.5.3: one GSTR-2B row matches one bill
 
 **Fixed**

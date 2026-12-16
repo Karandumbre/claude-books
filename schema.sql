@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   status         TEXT NOT NULL DEFAULT 'needs_review'
                  CHECK (status IN ('needs_review', 'approved', 'rejected')),
   source_file    TEXT,
+  source_email   TEXT,   -- the mailbox attachment it came from (account:message id:file name), so it is not entered twice
   notes          TEXT,
   created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   side_check     TEXT,  -- how kind was confirmed: 'tax_id', 'name', or 'unconfirmed'
