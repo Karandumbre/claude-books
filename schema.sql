@@ -152,6 +152,16 @@ CREATE TABLE IF NOT EXISTS bank_accounts (
   CHECK (iban IS NOT NULL OR account_number IS NOT NULL)
 );
 
+-- What the owner told the agent to do from now on ("this supplier is always rent"), so a new chat does not ask again.
+-- party_id NULL = applies to every contact. Advice for the agent only: entries still go to review.
+CREATE TABLE IF NOT EXISTS owner_rules (
+  id         INTEGER PRIMARY KEY,
+  party_id   INTEGER REFERENCES parties(id),
+  rule       TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Tax and invoicing rules per country, worked out by Claude (see SKILL.md). One JSON document per country.
 -- Saved so every invoice is checked against the same rules until Claude refreshes them.
 CREATE TABLE IF NOT EXISTS country_rules (

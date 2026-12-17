@@ -13,6 +13,7 @@ The AI assistant uses this CLI; dashboard.py imports the same functions. No depe
   books.py company [field=value ...]   (show, or set the business these books belong to)
   books.py contacts
   books.py contact new field=value ... | contact ID [field=value ...]
+  books.py remember list | add "rule" [--contact ID] | forget RULE_ID   (the owner's standing answers)
   books.py bank list [company|CONTACT_ID]
   books.py bank add company|CONTACT_ID iban=... [bic=... bank_name=... account_holder=... upi_id=name@bank]
   books.py rules [COUNTRY] | rules COUNTRY rules.json   (show, or save the assistant's rules for a country)
@@ -856,7 +857,43 @@ def get_contact(conn, contact_id):
     if not row:
         raise LookupError(f"no contact {contact_id}")
     return {"contact": dict(row), "invoices": list_invoices(conn, party_id=contact_id),
-            "bank_accounts": list_bank_accounts(conn, contact_id)}
+            "bank_accounts": list_bank_accounts(conn, contact_id), "owner_rules": list_owner_rules(conn, contact_id)}
+
+
+# ---------- the owner's standing answers ----------
+
+def list_owner_rules(conn, contact_id=None):
+    """Saved owner rules: all of them, or those for one contact plus the ones for every contact."""
+    sql = """SELECT r.id, r.party_id AS contact_id, p.name AS contact, r.rule, r.created_by, r.created_at
+             FROM owner_rules r LEFT JOIN parties p ON p.id = r.party_id"""
+    if contact_id is None:
+        return [dict(x) for x in conn.execute(sql + " ORDER BY p.name IS NOT NULL, p.name COLLATE NOCASE, r.id")]
+    return [dict(x) for x in conn.execute(sql + " WHERE r.party_id = ? OR r.party_id IS NULL ORDER BY r.party_id IS NULL, r.id",
+                                          (contact_id,))]
+
+
+def add_owner_rule(conn, rule, contact_id, actor):
+    actor, rule = to_actor(actor), clean_field("rule", rule)
+    if not rule:
+        raise ValueError("rule: say what to do, for example \"always rent, account 6200\"")
+    if contact_id is not None:
+        get_contact(conn, contact_id)  # LookupError for a wrong id
+    with conn:
+        rid = conn.execute("INSERT INTO owner_rules(party_id, rule, created_by) VALUES (?,?,?)",
+                           (contact_id, rule, actor)).lastrowid
+        log(conn, actor, None, "rule saved", {"rule_id": rid, "contact_id": contact_id, "rule": rule})
+    return next(r for r in list_owner_rules(conn) if r["id"] == rid)
+
+
+def forget_owner_rule(conn, rule_id, actor):
+    actor = to_actor(actor)
+    row = conn.execute("SELECT * FROM owner_rules WHERE id = ?", (rule_id,)).fetchone()
+    if not row:
+        raise LookupError(f"no rule {rule_id}")
+    with conn:
+        conn.execute("DELETE FROM owner_rules WHERE id = ?", (rule_id,))
+        log(conn, actor, None, "rule removed", {"rule_id": rule_id, "contact_id": row["party_id"], "rule": row["rule"]})
+    return {"removed": rule_id}
 
 
 def save_contact(conn, contact_id, fields, actor):
@@ -3122,6 +3159,10 @@ def main(argv=None):
     p = sub.add_parser("query"); p.add_argument("sql")
     p = sub.add_parser("company"); p.add_argument("changes", nargs="*", help="field=value")
     sub.add_parser("contacts")
+    p = sub.add_parser("remember", help="the owner's standing answers, so a new chat does not ask again")
+    p.add_argument("action", choices=["list", "add", "forget"])
+    p.add_argument("value", nargs="?", help="add: the rule, in the owner's words; forget: the rule id")
+    p.add_argument("--contact", type=int, help="the contact id it is about (leave out for every contact)")
     p = sub.add_parser("contact"); p.add_argument("id", help="contact id, or new")
     p.add_argument("changes", nargs="*", help="field=value")
     p = sub.add_parser("bank"); p.add_argument("action", choices=["list", "add"])
@@ -3261,6 +3302,15 @@ def main(argv=None):
                 out = set_company(conn, parse_changes(a.changes), a.actor) if a.changes else get_company(conn)
             elif a.cmd == "contacts":
                 out = list_contacts(conn)
+            elif a.cmd == "remember":
+                if a.action == "list":
+                    out = list_owner_rules(conn, a.contact)
+                elif a.action == "add":
+                    out = add_owner_rule(conn, a.value, a.contact, a.actor)
+                elif not (a.value or "").isdigit():
+                    raise ValueError("forget: give the rule id from: books.py remember list")
+                else:
+                    out = forget_owner_rule(conn, int(a.value), a.actor)
             elif a.cmd == "contact":
                 if a.id == "new":
                     out = save_contact(conn, None, parse_changes(a.changes), a.actor)

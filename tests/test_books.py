@@ -57,6 +57,25 @@ class BooksTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
+    def test_owner_rules_carry_over(self):
+        vendor = books.ingest(self.conn, SAMPLE)["party_id"]
+        books.add_owner_rule(self.conn, "always office supplies, account 6100", vendor, "claude")
+        books.add_owner_rule(self.conn, "phone bills: 50% personal", None, "claude")
+        self.conn.close(); self.conn = books.connect(self.db)  # a new chat: only the file carries over
+        rules = books.list_owner_rules(self.conn, vendor)
+        self.assertEqual([r["rule"] for r in rules], ["always office supplies, account 6100", "phone bills: 50% personal"])
+        self.assertEqual(books.get_contact(self.conn, vendor)["owner_rules"], rules)
+        other = books.save_contact(self.conn, None, {"name": "Other BV"}, "claude")["contact"]["id"]
+        self.assertEqual([r["rule"] for r in books.list_owner_rules(self.conn, other)], ["phone bills: 50% personal"])
+        with self.assertRaises(LookupError):
+            books.add_owner_rule(self.conn, "x", 999, "claude")
+        with self.assertRaises(ValueError):
+            books.add_owner_rule(self.conn, "  ", vendor, "claude")
+        self.assertEqual(cli(["--db", str(self.db), "remember", "forget", str(rules[0]["id"])]), 0)
+        self.assertEqual(len(books.list_owner_rules(self.conn)), 1)
+        actions = [r[0] for r in self.conn.execute("SELECT action FROM audit_log WHERE action LIKE 'rule %' ORDER BY id")]
+        self.assertEqual(actions, ["rule saved", "rule saved", "rule removed"])
+
     def test_ingest_clean_invoice(self):
         row = books.ingest(self.conn, SAMPLE)
         self.assertEqual(row["status"], "needs_review")

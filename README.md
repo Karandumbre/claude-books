@@ -150,6 +150,14 @@ new bills to pay, new invoices you sent, ones already in your books, and ones it
 add; they go to Review like any upload. It only reads your mailbox: it never deletes, moves or replies to an email.
 The same email or the same invoice is never entered twice.
 
+## It remembers your answers
+
+When you tell the agent something that should hold from now on, such as "Amazon is always office supplies" or
+"split the phone bill 50/50 with personal", it saves that as a rule in the books file. The next chat reads the rules
+and applies them instead of asking again, and says which rule it used so you can check. Rules only change how the
+agent fills in an entry: everything still goes to Review, and a rule can never approve, verify bank details or change
+where money is paid. Ask the agent to list or forget a rule at any time (`books.py remember list`).
+
 ## Sending invoices
 
 Ask Claude ("invoice Blue Fern for 10 hours of consulting at €95") or click **New invoice** under Receivables.

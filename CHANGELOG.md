@@ -4,6 +4,20 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.7.0: it remembers your answers
+
+**New**
+- When you tell the agent something that should hold from now on ("Amazon is always office supplies", "split the
+  phone bill 50/50 with personal"), it saves it as a rule in the books file. A new chat applies the saved rules
+  instead of asking again, and says when an entry followed one. Rules can be for one contact or for all of them.
+- `books.py remember list | add | forget` to see, save and remove rules. A contact's rules also show with
+  `books.py contact ID`. Every rule saved or removed is in the change log.
+- Rules never replace a person's check: entries still go to Review, and the agent refuses a rule that would approve,
+  verify bank details or change where money is paid.
+
+**Updating**
+- Existing books get one new table the first time 0.7.0 opens them. Older versions ignore it, so going back is safe.
+
 ## 0.6.0: bills from your email
 
 **New**
