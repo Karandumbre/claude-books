@@ -1,6 +1,6 @@
 {
   "name": "bookkeeping",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Bookkeeping for freelancers and small businesses. Claude reads invoices, receipts and bank statements into a local file, and a person approves each entry in a dashboard before it counts in reports.",
   "author": {
     "name": "Karan Dumbre",

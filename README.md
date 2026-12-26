@@ -297,8 +297,8 @@ python3 scripts/books.py --db books/books.db query "SELECT * FROM aging"
   and the dashboard refuses the name "claude". Installed as a Claude Code plugin, a hook (`hooks/guard.py`) also
   refuses the other ways around it: posting to the dashboard's API under a person's name, calling the library from
   Python, opening `books.db` with `sqlite3`, and `--actor`. It checks the text of each command, so it raises the bar
-  rather than locking the door, and it does not run for a copied folder, in other agents, or on Windows without Git Bash.
-  Approvals there rest on the agent following the skill's instructions. The hook is a short Python script that runs on
+  rather than locking the door, and it does not run for a copied folder or in other agents. Approvals there
+  rest on the agent following the skill's instructions. The hook is a short Python script that runs on
   your computer before each command or file edit; it saves and sends nothing.
 - Arithmetic checks (line items vs subtotal, subtotal + tax vs total, quantity x price, due before issue,
   overpaid) show as warnings on the invoice instead of blocking it, so a person decides.

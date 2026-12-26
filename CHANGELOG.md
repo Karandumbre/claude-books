@@ -4,6 +4,13 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.7.2: safety hook back on every Windows
+
+**Fixed**
+- The safety hook runs again on Windows without Git Bash. 0.7.1 had dropped that to meet the rules of Claude's plugin
+  directory, but the directory takes plugins with hooks or scripts only from verified organizations, so claude-books is
+  not listed there. Installing from GitHub works as before.
+
 ## 0.7.1: ready for Claude's plugin directory
 
 **Changed**
