@@ -4,6 +4,14 @@ Each release gets a section at the top: `## X.Y.Z: short title`, then its notes.
 tests pass, GitHub creates release vX.Y.Z from it and adds the update steps below the notes. Changes without a new
 section are not released yet.
 
+## 0.7.1: ready for Claude's plugin directory
+
+**Changed**
+- The plugin has a manifest (`.claude-plugin/plugin.json`) with its version, as Claude's plugin directory requires.
+- The safety hook starts with a simpler command, because the directory refuses the old one. It still finds `python3`,
+  `py` or `python`. On Windows without Git Bash the hook no longer runs: Claude Code shows a hook error and goes on, and
+  approvals there rest on Claude following the skill's instructions. Installing Git for Windows brings the hook back.
+
 ## 0.7.0: it remembers your answers
 
 **New**

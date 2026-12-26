@@ -76,7 +76,8 @@ Please keep these in every change:
 
 ## Releases
 
-Add a section at the top of `CHANGELOG.md`, like `## 0.4.3: faster imports`, with the notes under it. When it reaches
+Add a section at the top of `CHANGELOG.md`, like `## 0.4.3: faster imports`, with the notes under it, and set the same
+`version` in `.claude-plugin/plugin.json` (a test checks they match). When it reaches
 main and the tests pass, GitHub publishes release v0.4.3 from it, and the website shows it. Raise the last number for
 fixes and the middle one for new features.
 
